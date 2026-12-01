@@ -11,7 +11,7 @@
 实现包含两个共享同一 `DualPaiNN` 主干、但条件分布不同的模型：
 
 - **propagator**：以时间延迟帧对的起始帧 `x_start` 加一个自适应的 Maxwell-Boltzmann 先验样本为输入，学习输运到 `t` 时刻后的终止帧 `x_end` 的速度场（对应原实现的 `TimeDelayedPairDataset`）。
-- **corrector**：对单帧加噪后修正：输入是加噪副本，邻居表由加噪位置构建，目标是无噪帧，先验为 `UniformScaleNormalPrior(0.25)` 与 `MaxwellBoltzmannPrior(0.1)`（对应原实现的 `NoisedFrameDataset`）。
+- **corrector**：训练数据为 `NoisedFrameDataset`，每个样本只取一条轨迹中的单帧：对该帧施加 `UniformScaleNormalPrior(0.25)` 得到加噪输入（邻居表也由加噪位置构建），目标是无噪帧。这里的噪声是输入扰动，与流匹配的起始先验 `MaxwellBoltzmannPrior(0.1)` 是两个独立的量（对应原实现的 `NoisedFrameDataset`）。
 
 轨迹积分由 [`IntegratorPredictor`](../../../ppmat/predictor/integrator_predictor.py) 完成：只看初始结构、晶格、温度、元素表和随机种子，不使用任何未来帧，用 Euler 或 Heun 步积分 propagator 速度场，每 `corrector_every` 步可选施加一次 corrector。
 
@@ -46,7 +46,7 @@
 
 官方数据与划分来自 LiFlow 仓库 `learningmatter-mit/liflow`（commit `e6fc475`）和 Zenodo 记录 `10.5281/zenodo.14889658`；LGPS 1400 K 轨迹使用上游 `data/LGPS` 中的测试输入与 `train.csv` / `val.csv` / `test.csv`，本仓库不重新划分。完整训练数据集较大，按官方来源下载后放入 `data/liflow/`；`dataset_mini` 仅用于加载与最小训练验证，不代表论文规模训练。
 
-采样策略：propagator 保留时间延迟帧对采样与自适应 Maxwell-Boltzmann 先验；corrector 保留单帧加噪采样，先验为 `UniformScaleNormalPrior(0.25)` 与 `MaxwellBoltzmannPrior(0.1)`。
+采样策略：propagator 保留时间延迟帧对采样与自适应 Maxwell-Boltzmann 起始先验；corrector 保留单帧采样，对输入帧施加 `UniformScaleNormalPrior(0.25)` 作为输入扰动，流匹配的起始先验是独立的 `MaxwellBoltzmannPrior(0.1)`。
 
 ## Models
 
@@ -78,7 +78,7 @@ loss      = mean_nodes( sum_xyz( (v_pred - v_target)^2 ) )
 | 真实数据推理与上游数值对齐（LGPS 1400 K 小样本） | 官方公开权重 `liflow_universal.zip` + 上游 `ckpt/P_universal.ckpt`，Zenodo LGPS 官方初始结构、`positions_1400K.npz` / `lattice.npy` / `element_index.npy` | 200 原子体系 5 步积分；`max\|Δr\| = 2.64e-4 Å`，MSD(Li) 7.6324315(Paddle) vs 7.6324291(PyTorch) | 通过（小样本，非完整复现） |
 | 真实数据结构指标（同上设置） | 同上，末帧配对分布（最小镜像、2–4 Å 首壳） | Li–Li / Li–P / Li–S 的平均键距 Paddle vs PyTorch | 3.2258081/3.2258115、3.3831053/3.3831050、3.0558127/3.0558123 Å，一致 |
 
-以上真实数据项只跑了一条 5 步轨迹（seed 42、200 原子），用于确认 Paddle 实现与上游在真实输入上给出同一结果，**不是论文级轨迹复现**；与参考 AIMD 的差异来自积分步数很少，不作为精度结论。
+以上真实数据项只跑了一条 5 步轨迹（seed 42、200 原子），用于确认 Paddle 实现与上游在真实输入上给出同一结果，**不是论文级轨迹复现**，也不作为与参考 AIMD 的精度结论。
 
 仓库 YAML 的最小训练冒烟：`molecular_dynamics_integrator/train.py -c .../liflow_universal_propagator.yaml` 在 `test/fixtures/liflow/dataset_mini` 上跑完 1 个 epoch（train 11 步 + eval 11 步，`loss` 2.526769）并保存 `checkpoints/best`；推理配置用公开权重在 `example_data/initial_structure.npz` 上输出 `trajectory.npy` / `.xyz` / `run_metadata.json`。
 
@@ -90,7 +90,13 @@ loss      = mean_nodes( sum_xyz( (v_pred - v_target)^2 ) )
 wget https://paddle-org.bj.bcebos.com/paddlematerials/checkpoints/molecular_dynamics_integrator/liflow/liflow_universal.zip
 ```
 
-包内为 `liflow_universal.yaml` 与 `checkpoints/best.pdparams`、`checkpoints/best.json`，条目均为正斜杠路径；替换包的 SHA256 为 `416a490db8371762cf201b1bf58e8cb68170d8bb2e8d7d1ba2fce9ac40f2342e`。
+当前 BCE 上的公开包（下载后 SHA256 `b04bcc91ba67cc1044580da01525b6623324f1f2e465da4af3a609bf97714bc4`，652353 字节）是较早打包的扁平结构，条目为 `liflow_universal.yaml`、`checkpoints\best.json`、`checkpoints\best.pdparams`（Windows 反斜杠分隔），配置为旧的 `LiFlowDataset` 版本。仓库的包解析契约与 `docs/model_package.md` 要求 `<model_name>/<model_name>.yaml` 加 `<model_name>/checkpoints/best.pdparams`，因此已另行准备替换包，待维护者上传到同一 BCE 地址后生效：
+
+- 替换包 SHA256 `7638bbbd5e805927636213e88d4d7cc74a235d609a8d4f52347fd5910e506512`，651860 字节；
+- 条目为 `liflow_universal/liflow_universal.yaml`（内容等同本仓库的 `liflow_universal_propagator.yaml`）与 `liflow_universal/checkpoints/best.pdparams`，均为正斜杠路径；
+- `best.pdparams` 与当前公开包逐字节相同（SHA256 `cc9bab9341ab24eda9ccddf84c4bdad914240f73d3fa3d667f42c9491848353e`），45 个 state dict 键、174842 个 float32 参数，与上游 propagator 权重 `ckpt/P_universal.ckpt` 逐层一致；因此该包只发布 propagator，不含独立的 corrector 权重。
+
+在 BCE 更新之前，README 中的一键推理命令仍会命中上述当前公开包。
 
 ### Training
 

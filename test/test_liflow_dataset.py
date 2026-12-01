@@ -129,6 +129,9 @@ def test_corrector_uses_clean_frame_and_noise_only(mini_dataset_path):
 
 
 def test_corrector_noise_magnitude_follows_uniform_scale_prior(mini_dataset_path):
+    # The train split draws from the global NumPy RNG, so seed it to make the
+    # sampled noise reproducible.
+    np.random.seed(0)
     dataset = NoisedFrameDataset(path=mini_dataset_path, split="train", seed=5)
     noises = []
     for idx in range(len(dataset)):
@@ -138,10 +141,16 @@ def test_corrector_noise_magnitude_follows_uniform_scale_prior(mini_dataset_path
         )
         noises.append(noise.reshape(-1))
     noise = np.concatenate(noises)
-    # ``UniformScaleNormalPrior(0.25)`` draws per-atom sigma ~ U(0, 0.25), so the
-    # pooled standard deviation is well below the upper bound and non-zero.
-    assert 0.02 < float(noise.std()) < 0.25
-    assert abs(float(noise.mean())) < 0.05
+    # ``UniformScaleNormalPrior(0.25)`` draws one sigma per atom from U(0, 0.25),
+    # so the pooled 3D standard deviation is ``0.25 / sqrt(3)`` and non-zero.
+    expected_std = 0.25 / np.sqrt(3.0)
+    # Bounds are four standard errors of the sample standard deviation, which
+    # keeps the small fixture from being flaky.
+    std_error = expected_std / np.sqrt(2.0 * (noise.size - 1))
+    assert abs(float(noise.std()) - expected_std) < 4.0 * std_error
+    # Zero mean in expectation; the tolerance is again the standard error of the
+    # mean instead of a fixed constant.
+    assert abs(float(noise.mean())) < 4.0 * expected_std / np.sqrt(noise.size)
 
 
 def test_train_sampling_is_dynamic(mini_dataset_path):
