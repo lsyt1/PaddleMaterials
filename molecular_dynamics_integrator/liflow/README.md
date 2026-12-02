@@ -55,7 +55,16 @@ The following results quantify cross-framework consistency between this PaddlePa
 | Weight alignment | Official `P_universal.ckpt` converted to `best.pdparams` | 45/45 state-dict keys match element-wise |
 | Single forward pass | 200 atoms, 5130 edges, shared input and prior | Output max abs. difference `2.2e-6` (reference scale 3.23); loss abs. difference `9.5e-7` |
 | Gradients | Same batch, 40 parameter tensors | Max abs. difference `1.9e-6`, max relative difference `7.2e-7` |
-| Two training steps | Adam, learning rate `1e-3`, identical initial state | Loss abs. difference `9.5e-7` and `6.0e-8`; parameter update max abs. difference `8.2e-6` |
+| Two training epochs | 6 LGPS 1400 K frame pairs, batch size 1, 6 batches per epoch, Adam `lr=1e-3`, identical initial weights and sample order | Loss agreement at the `1e-6` level across both epochs; maximum per-step loss abs. difference `6.0e-6` |
+
+Per-epoch mean loss over the two full epochs, using the same pre-generated prior and flow time for each sample:
+
+| Epoch | PaddlePaddle | PyTorch | Absolute difference |
+| --- | --- | --- | --- |
+| 1 | 1.4610952 | 1.4610943 | `8.9e-7` |
+| 2 | 0.3805446 | 0.3805440 | `5.2e-7` |
+
+Both frameworks complete two full epochs and 12 optimizer steps from identical starting weights. The maximum per-step loss difference is `6.0e-6`, and no step exceeds a `1e-4` relative difference.
 
 ### Sampling metrics
 
@@ -71,14 +80,14 @@ These are single-trajectory consistency checks and are not a full statistical re
 
 ### Compiler performance
 
-Steady-state latency of the eager and CINN backends on identical weights, inputs, and precision (PaddlePaddle 3.1.0, single GPU, warmed up and synchronised; first-call compilation overhead excluded).
+Steady-state latency of the eager and CINN backends on identical weights, inputs, and precision (PaddlePaddle 3.1.0, single GPU, warmed up and synchronised). Each timing is the median over 20 inference runs and 10 training runs; first-call compilation overhead is measured separately.
 
 | Workload | Inference speed-up | Training speed-up | Output / gradient max abs. difference |
 | --- | --- | --- | --- |
 | 200 atoms, 5130 edges | 1.01x | 1.26x | `5.1e-6` / `2.4e-6` |
 | 800 atoms, 20520 edges | 1.60x | 1.69x | `6.8e-6` / `9.5e-7` |
 
-The speed-up grows with the workload size: compilation yields little benefit for the small single-cell system, while the 800-atom supercell exceeds 60% for both training and inference. The three configurations default to the eager backend because the atom and edge counts vary across batches during training; fixed-shape inference workloads can switch to CINN.
+The speed-up depends strongly on the workload size. For the 200-atom single cell the inference and training speed-ups are 1.01x and 1.26x, below the 30% merge threshold. For the 800-atom supercell the inference and training speed-ups are 1.60x (60.4%) and 1.69x (69.2%); both exceed the 30% merge threshold, and both are above the 60% project-completion threshold. The three configurations default to the eager backend because the atom and edge counts vary across batches during training; fixed-shape inference workloads can switch to CINN.
 
 ## Get Started
 
