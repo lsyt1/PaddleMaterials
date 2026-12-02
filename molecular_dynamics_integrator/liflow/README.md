@@ -17,11 +17,24 @@ Trajectory sampling is carried out by `IntegratorPredictor`, which requires only
 
 ## Datasets
 
-LiFlow is trained on time-delayed frame pairs extracted from long molecular dynamics trajectories. The universal model is trained on trajectories derived from the Materials Project, and the LGPS variant is trained on ab initio molecular dynamics trajectories of Li10GeS2P12 at 650-1400 K. The data are organised as one trajectory-index CSV per split together with per-temperature position archives, atomic numbers, lattice matrices, and a global element lookup table. Splits are assigned at the trajectory level, so frames from the same trajectory never appear in different splits, and the validation frame selection is deterministic and seeded.
+LiFlow is trained on time-delayed frame pairs extracted from long molecular dynamics trajectories. The universal model is trained on trajectories derived from the Materials Project, and the LGPS variant is trained on ab initio molecular dynamics trajectories of Li10GeP2S12 at 650-1400 K. The data are organised as one trajectory-index CSV per split together with per-temperature position archives, atomic numbers, lattice matrices, and a global element lookup table. Splits are assigned at the trajectory level, so frames from the same trajectory never appear in different splits, and the validation frame selection is deterministic and seeded.
 
-The official datasets, splits, and protocol are distributed with the reference LiFlow release (Zenodo record `10.5281/zenodo.14889658`). A small fixture is bundled with this repository for loader and smoke-test verification:
+The official datasets and splits are distributed with the reference LiFlow release; see the upstream repository for the dataset link and license. To use them, place the extracted files under `data/liflow` with the following layout:
 
-| Dataset | Source | Train | Val | Test |
+```
+data/liflow/
+├── train.csv, val.csv, test.csv   # columns: name, temp, t_start, t_end, prior_Li, prior_frame, comp
+├── positions_{T}K.npz             # dict: name -> float32 [n_frames, n_atoms, 3], one file per temperature T
+├── atomic_numbers.npy             # pickled dict: name -> integer array
+├── lattice.npy                    # pickled dict: name -> 3x3 float array
+└── element_index.npy              # integer table mapping atomic number -> embedding index
+```
+
+A split reads one `positions_{T}K.npz` file for each temperature listed in its `temp` column. The dataset root defaults to `data/liflow`; to use a different directory, override it on the command line, for example `Dataset.train.dataset.__init_params__.path=/path/to/liflow`.
+
+A small fixture is bundled with this repository for loader and smoke-test verification:
+
+| Dataset | Source | Train rows | Val rows | Test rows |
 | --- | --- | --- | --- | --- |
 | `dataset_mini` (800 K) | this repository | 3 | 2 | 1 |
 
@@ -68,7 +81,7 @@ Both frameworks complete two full epochs and 12 optimizer steps from identical s
 
 ### Sampling metrics
 
-Sampled with the official evaluation protocol (25 physical steps, 10 flow steps, Euler solver, seed 42) on an LGPS 1400 K trajectory. Both implementations consume the same pre-generated priors, so the differences reflect the implementation rather than sampling randomness.
+This check runs the universal propagator only, without the corrector, on a single LGPS 1400 K trajectory. Starting from frame 0 of `positions_1400K.npz`, it performs 25 trajectory advances of 10 Euler flow steps each (seed 42); both implementations consume the same pre-generated priors, so the differences reflect the implementation rather than sampling randomness. This is a single-trajectory alignment, and not a reproduction of the paper or of the LGPS-specific evaluation script, which defaults to 1000 steps with the LGPS propagator and corrector.
 
 | Metric | PaddlePaddle | PyTorch | Relative difference |
 | --- | --- | --- | --- |
@@ -76,18 +89,20 @@ Sampled with the official evaluation protocol (25 physical steps, 10 flow steps,
 | MSD, non-Li | 187.784673 | 187.784477 | `1.0e-6` |
 | RDF mean absolute error | 0.12926738 | 0.12926741 | `2.0e-7` |
 
-These are single-trajectory consistency checks and are not a full statistical reproduction of the paper.
+MSD is the final-frame squared displacement relative to the initial frame, summed over the three axes and averaged over the atom group, in Å²; coordinates are centre-of-mass recentred and not unwrapped, following the upstream definition. The non-Li group contains every atom with an atomic number other than 3. RDF MAE compares each predicted trajectory (frames 6-26) with the same AIMD reference (`positions_1400K.npz[500::100]`) using a 5.0 Å cutoff and 50 bins; the relative-difference column compares the two frameworks' MAE values. These are single-trajectory consistency checks and are not a full statistical reproduction of the paper.
 
 ### Compiler performance
 
-Steady-state latency of the eager and CINN backends on identical weights, inputs, and precision (PaddlePaddle 3.1.0, single GPU, warmed up and synchronised). Each timing is the median over 20 inference runs and 10 training runs; first-call compilation overhead is measured separately.
+Steady-state latency of the eager and CINN backends on identical weights, inputs, and precision (PaddlePaddle 3.1.0, single GPU with CUDA, float32, warmed up and synchronised). Inference timing covers `model.predict` under `no_grad`; training timing covers one forward pass, one backward pass, and one optimizer step. Each value is the median of 20 inference runs and 10 training runs; first-call compilation overhead is excluded.
 
-| Workload | Inference speed-up | Training speed-up | Output / gradient max abs. difference |
-| --- | --- | --- | --- |
-| 200 atoms, 5130 edges | 1.01x | 1.26x | `5.1e-6` / `2.4e-6` |
-| 800 atoms, 20520 edges | 1.60x | 1.69x | `6.8e-6` / `9.5e-7` |
+| Workload | Backend | Inference (ms) | Training (ms) | Inference gain | Training gain |
+| --- | --- | --- | --- | --- | --- |
+| 200 atoms, 5130 edges | eager | 7.99 | 19.90 | - | - |
+| 200 atoms, 5130 edges | CINN | 7.90 | 15.84 | +1.1% | +25.7% |
+| 800 atoms, 20520 edges | eager | 13.30 | 19.85 | - | - |
+| 800 atoms, 20520 edges | CINN | 8.29 | 11.73 | +60.4% | +69.2% |
 
-The speed-up depends strongly on the workload size. For the 200-atom single cell the inference and training speed-ups are 1.01x and 1.26x, below the 30% merge threshold. For the 800-atom supercell the inference and training speed-ups are 1.60x (60.4%) and 1.69x (69.2%); both exceed the 30% merge threshold, and both are above the 60% project-completion threshold. The three configurations default to the eager backend because the atom and edge counts vary across batches during training; fixed-shape inference workloads can switch to CINN.
+The gain is computed as `eager / CINN - 1`. The CINN output and gradient match eager to `5.1e-6` and `2.4e-6` (200 atoms) and `6.8e-6` and `9.5e-7` (800 atoms). The gain depends on workload size: the 200-atom single cell stays below the 30% merge threshold, while the 800-atom supercell exceeds both the 30% merge threshold and the 60% project-completion threshold. These are single-workload measurements and are not extrapolated to a global acceptance result. The three configurations default to the eager backend because the atom and edge counts vary across batches during training; fixed-shape inference workloads can switch to CINN.
 
 ## Get Started
 
@@ -114,6 +129,21 @@ python molecular_dynamics_integrator/train.py -c molecular_dynamics_integrator/l
 
 # Corrector
 python molecular_dynamics_integrator/train.py -c molecular_dynamics_integrator/liflow/configs/liflow_universal_corrector.yaml
+```
+
+### Smoke test on the bundled fixture
+
+The following commands use the official training entrypoint with the bundled `dataset_mini` and run from the repository root without external data. They override the train, validation, and test roots and the worker count so that no download is required.
+
+```bash
+# Two training iterations (also runs one validation pass)
+python molecular_dynamics_integrator/train.py -c molecular_dynamics_integrator/liflow/configs/liflow_universal_propagator.yaml Trainer.max_epochs=1 Trainer.max_iter=2 Trainer.output_dir=output/liflow_smoke Dataset.train.dataset.__init_params__.path=test/fixtures/liflow/dataset_mini Dataset.val.dataset.__init_params__.path=test/fixtures/liflow/dataset_mini Dataset.train.loader.num_workers=0 Dataset.val.loader.num_workers=0
+
+# Validation with a checkpoint
+python molecular_dynamics_integrator/train.py -c molecular_dynamics_integrator/liflow/configs/liflow_universal_propagator.yaml Global.do_train=False Global.do_eval=True Global.do_test=False Trainer.pretrained_model_path=/path/to/best.pdparams Trainer.output_dir=output/liflow_eval Dataset.val.dataset.__init_params__.path=test/fixtures/liflow/dataset_mini Dataset.val.loader.num_workers=0
+
+# Testing with a checkpoint
+python molecular_dynamics_integrator/train.py -c molecular_dynamics_integrator/liflow/configs/liflow_universal_propagator.yaml Global.do_train=False Global.do_eval=False Global.do_test=True Trainer.pretrained_model_path=/path/to/best.pdparams Trainer.output_dir=output/liflow_test Dataset.test.dataset.__init_params__.path=test/fixtures/liflow/dataset_mini Dataset.test.loader.num_workers=0
 ```
 
 ### Validation
