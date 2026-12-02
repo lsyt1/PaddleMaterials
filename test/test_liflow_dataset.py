@@ -36,6 +36,7 @@ from ppmat.datasets.liflow_dataset import LiFlowDataset
 from ppmat.datasets.liflow_noised_frame_dataset import NoisedFrameDataset
 from ppmat.models.liflow.prior import AdaptiveMaxwellBoltzmannPrior
 from ppmat.models.liflow.prior import MaxwellBoltzmannPrior
+from ppmat.models.liflow.prior import UniformScaleNormalPrior
 
 DATASET_CLASSES = [LiFlowDataset, NoisedFrameDataset]
 
@@ -128,29 +129,42 @@ def test_corrector_uses_clean_frame_and_noise_only(mini_dataset_path):
     np.testing.assert_allclose(velocity, -(noise + prior), atol=1e-5)
 
 
-def test_corrector_noise_magnitude_follows_uniform_scale_prior(mini_dataset_path):
-    # The train split draws from the global NumPy RNG, so seed it to make the
-    # sampled noise reproducible.
-    np.random.seed(0)
-    dataset = NoisedFrameDataset(path=mini_dataset_path, split="train", seed=5)
-    noises = []
+def test_uniform_scale_normal_prior_noise_statistics():
+    # Drive the prior with an explicit, independent generator: the statistics
+    # must not depend on the global NumPy RNG state.
+    prior = UniformScaleNormalPrior(scale=0.25, seed=1234)
+    rng = np.random.default_rng(20260910)
+    noise = prior.sample(shape=(2000, 3), rng=rng)
+    # ``UniformScaleNormalPrior(0.25)`` draws one sigma per atom from U(0, 0.25),
+    # so the pooled 3D standard deviation is ``0.25 / sqrt(3)``.
+    expected_std = 0.25 / np.sqrt(3.0)
+    std_error = expected_std / np.sqrt(2.0 * (noise.size - 1))
+    assert abs(float(noise.std()) - expected_std) < 4.0 * std_error
+    assert abs(float(noise.mean())) < 4.0 * expected_std / np.sqrt(noise.size)
+
+
+def test_corrector_applies_the_injected_noise_verbatim(mini_dataset_path):
+    """The corrector noise is exactly ``start - end`` for any injected prior."""
+
+    class _ConstantNoise:
+        def sample(self, shape, rng=None):
+            return np.full(shape, 0.25, dtype=np.float32)
+
+    dataset = NoisedFrameDataset(
+        path=mini_dataset_path, split="train", seed=5, noise=_ConstantNoise()
+    )
     for idx in range(len(dataset)):
         sample = dataset[idx]
         noise = _as_numpy(sample["start_positions"]) - _as_numpy(
             sample["end_positions"]
         )
-        noises.append(noise.reshape(-1))
-    noise = np.concatenate(noises)
-    # ``UniformScaleNormalPrior(0.25)`` draws one sigma per atom from U(0, 0.25),
-    # so the pooled 3D standard deviation is ``0.25 / sqrt(3)`` and non-zero.
-    expected_std = 0.25 / np.sqrt(3.0)
-    # Bounds are four standard errors of the sample standard deviation, which
-    # keeps the small fixture from being flaky.
-    std_error = expected_std / np.sqrt(2.0 * (noise.size - 1))
-    assert abs(float(noise.std()) - expected_std) < 4.0 * std_error
-    # Zero mean in expectation; the tolerance is again the standard error of the
-    # mean instead of a fixed constant.
-    assert abs(float(noise.mean())) < 4.0 * expected_std / np.sqrt(noise.size)
+        np.testing.assert_allclose(noise, 0.25, atol=1e-6)
+        # ``velocity = end - (start + prior) = -(noise + prior)``.
+        np.testing.assert_allclose(
+            _as_numpy(sample["velocity"]),
+            -(noise + _as_numpy(sample["prior"])),
+            atol=1e-6,
+        )
 
 
 def test_train_sampling_is_dynamic(mini_dataset_path):

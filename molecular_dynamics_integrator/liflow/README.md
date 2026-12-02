@@ -2,161 +2,136 @@
 
 [Flow Matching for Accelerated Simulation of Atomic Transport in Crystalline Materials](https://doi.org/10.1038/s42256-025-01125-4)
 
-移植自 [learningmatter-mit/liflow](https://github.com/learningmatter-mit/liflow)，参考实现固定于 commit [`e6fc475`](https://github.com/learningmatter-mit/liflow/tree/e6fc475361d046865f12cae1aee11c4f56c48d87)。原实现为 MIT License，版权与许可声明随移植代码保留在各文件头部（见 [License](#license)）。
+This directory contains a PaddlePaddle implementation of LiFlow, ported from the official [learningmatter-mit/liflow](https://github.com/learningmatter-mit/liflow) repository (reference commit `e6fc475`). The model definition, data pipeline, training, and inference interfaces follow the reference implementation so that the officially trained checkpoints can be loaded directly.
 
 ## Abstract
 
-分子动力学模拟中，原子输运（如锂离子导体中的 Li 扩散）需要大量短时间步的 SDE 采样，计算代价高。LiFlow 把体系随时间的演化看成一个在时间延迟帧对之间搬运概率密度的连续流，用流匹配（flow matching）直接学习速度场，一次积分即可从当前帧推进到时间延迟后的目标帧，替代逐步 SDE 采样。
+Molecular dynamics simulations of atomic transport, such as Li-ion diffusion in solid electrolytes, require many short stochastic steps and are therefore computationally expensive. LiFlow represents the temporal evolution of a structure as a continuous probability flow between time-delayed frame pairs and learns the corresponding velocity field with flow matching. A single integration of the learned field advances a structure by a fixed time delay, replacing step-by-step stochastic sampling.
 
-实现包含两个共享同一 `DualPaiNN` 主干、但条件分布不同的模型：
+The implementation provides two models that share a DualPaiNN backbone but differ in their conditioning:
 
-- **propagator**：以时间延迟帧对的起始帧 `x_start` 加一个自适应的 Maxwell-Boltzmann 先验样本为输入，学习输运到 `t` 时刻后的终止帧 `x_end` 的速度场（对应原实现的 `TimeDelayedPairDataset`）。
-- **corrector**：训练数据为 `NoisedFrameDataset`，每个样本只取一条轨迹中的单帧：对该帧施加 `UniformScaleNormalPrior(0.25)` 得到加噪输入（邻居表也由加噪位置构建），目标是无噪帧。这里的噪声是输入扰动，与流匹配的起始先验 `MaxwellBoltzmannPrior(0.1)` 是两个独立的量（对应原实现的 `NoisedFrameDataset`）。
+- **Propagator.** Conditions on the start frame of a time-delayed pair together with a sampled adaptive Maxwell-Boltzmann prior, and learns the velocity field that transports the structure to the end frame of the pair.
+- **Corrector.** Trained on individual frames. Each frame is perturbed with a uniform-scale Gaussian noise to form the input, and the clean frame is used as the target. This input perturbation is a distinct quantity from the Maxwell-Boltzmann prior that initialises the flow-matching integration.
 
-轨迹积分由 [`IntegratorPredictor`](../../../ppmat/predictor/integrator_predictor.py) 完成：只看初始结构、晶格、温度、元素表和随机种子，不使用任何未来帧，用 Euler 或 Heun 步积分 propagator 速度场，每 `corrector_every` 步可选施加一次 corrector。
+Trajectory sampling is carried out by `IntegratorPredictor`, which requires only the initial structure, lattice, temperature, element table, and a random seed. It integrates the propagator velocity field with an Euler or Heun scheme and optionally applies the corrector every `corrector_every` steps.
 
 ## Datasets
 
-数据集按"一个温度一份轨迹文件、一条轨迹一行索引"组织。数据目录（两个训练配置中的 `path` 均为 `data/liflow`）包含：
+LiFlow is trained on time-delayed frame pairs extracted from long molecular dynamics trajectories. The universal model is trained on trajectories derived from the Materials Project, and the LGPS variant is trained on ab initio molecular dynamics trajectories of Li10GeS2P12 at 650-1400 K. The data are organised as one trajectory-index CSV per split together with per-temperature position archives, atomic numbers, lattice matrices, and a global element lookup table. Splits are assigned at the trajectory level, so frames from the same trajectory never appear in different splits, and the validation frame selection is deterministic and seeded.
 
-| 文件 | 内容 |
-| --- | --- |
-| `train.csv` / `val.csv` / `test.csv` | 划分索引，每条轨迹一行，列为 `name, temp, t_start, t_end, prior_Li, prior_frame, comp` |
-| `positions_{temp}K.npz` | 各温度下的轨迹帧，键为轨迹名，值为 `(T, N, 3)` 的坐标数组 |
-| `atomic_numbers.npy` | 键为轨迹名、值为该轨迹各原子原子序数 `(N,)` 的字典 |
-| `lattice.npy` | 键为轨迹名、值为 `(3, 3)` 晶格的字典 |
-| `element_index.npy` | 长度 93 的全局元素查找表，`element_index[Z]` 把原子序数映射为训练时的元素索引；稀有气体位置为 `-1`（不参与训练），有效索引共 77 个 |
+The official datasets, splits, and protocol are distributed with the reference LiFlow release (Zenodo record `10.5281/zenodo.14889658`). A small fixture is bundled with this repository for loader and smoke-test verification:
 
-原版按温度索引轨迹（每个温度单独一个文件），转为本仓库 CSV 的规则：
+| Dataset | Source | Train | Val | Test |
+| --- | --- | --- | --- | --- |
+| `dataset_mini` (800 K) | this repository | 3 | 2 | 1 |
 
-- 同一温度下的所有轨迹写入同一个 `positions_{temp}K.npz`，`temp` 列记录该行温度。
-- `t_start` / `t_end` 是该行在轨迹帧数组中的起止索引，即时间延迟帧对；`prior_Li` / `prior_frame` 选择 Maxwell-Boltzmann 先验帧。
-- 拓扑信息（原子数、元素序数、晶格）不随温度变化，按轨迹名存入 `atomic_numbers.npy` / `lattice.npy`。
-- `element_index.npy` 与 checkpoint 训练时一致：Li(Z=3)→1、O(Z=8)→6、P(Z=15)→12；该表以原子序数 `Z` 直接索引，不是压缩后的 18 槽位表。随仓库提供的 `example_data/initial_structure.npz` 中 `atomic_numbers=[3,8,3,8]` 查表得元素索引 `[1,6,1,6]`，与官方 Zenodo 数据表一致。
-
-划分规则：按整条轨迹分配（一条轨迹只出现在一个 split），同一轨迹的帧不会跨 split，避免帧泄漏；`seed=42`，validation 对每行用 `default_rng(seed + row_idx)` 确定性抽取 `num_validation_times` 个流时间。
-
-随仓库提供的小样本 `test/fixtures/liflow/dataset_mini/`：
-
-| Dataset | Train | Val | Test |
-| --- | --- | --- | --- |
-| dataset_mini（800 K） | 3 | 2 | 1 |
-
-共 6 条轨迹（`train_a/b/c`、`val_a/b`、`test_a`），每条 120 帧；`train_c` 含 5 个原子（其余 3–4 个原子）用于覆盖不同原子数。
-
-官方数据与划分来自 LiFlow 仓库 `learningmatter-mit/liflow`（commit `e6fc475`）和 Zenodo 记录 `10.5281/zenodo.14889658`；LGPS 1400 K 轨迹使用上游 `data/LGPS` 中的测试输入与 `train.csv` / `val.csv` / `test.csv`，本仓库不重新划分。完整训练数据集较大，按官方来源下载后放入 `data/liflow/`；`dataset_mini` 仅用于加载与最小训练验证，不代表论文规模训练。
-
-采样策略：propagator 保留时间延迟帧对采样与自适应 Maxwell-Boltzmann 起始先验；corrector 保留单帧采样，对输入帧施加 `UniformScaleNormalPrior(0.25)` 作为输入扰动，流匹配的起始先验是独立的 `MaxwellBoltzmannPrior(0.1)`。
+The fixture contains six short trajectories of 120 frames each and is intended only for verifying data loading and a minimal training run; it does not represent the full training scale.
 
 ## Models
 
-给定原子坐标与晶格，`DualPaiNN` 在截断半径 `r_max=5.0 Å` 内构建原子图，用 `num_radial_basis=20` 个径向基编码原子间距，经 `num_layers=3` 层消息传递更新节点特征，`num_elements=77` 个元素嵌入，参考温度 `ref_temp=1000.0 K`，`r_offset=0.5`。
+Given atomic coordinates and lattice vectors, DualPaiNN constructs an atom graph within a cutoff radius of `r_max = 5.0 Å`. Interatomic distances are expanded with 20 radial basis functions, node features are updated through three message-passing layers, and element embeddings are drawn from a vocabulary of 77 elements. The reference temperature is 1000 K.
 
-流匹配目标（与原实现 `FlowModule` 一致）：
+Training follows the flow-matching objective. For a time-delayed frame pair `(x_start, x_end)` and a sampled prior, the interpolation path is constructed as
 
 ```
-x_0       = x_start + prior
-x_t       = (1 - t) * x_0 + t * x_end      # t ~ U(0, 1)
-velocity  = x_end - x_0                    # prediction_mode: velocity
-loss      = mean_nodes( sum_xyz( (v_pred - v_target)^2 ) )
+x0 = x_start + prior
+xt = (1 - t) * x0 + t * x_end,   t ~ U(0, 1)
+v  = x_end - x0
+L  = mean_i sum_a (v_pred - v)_ia^2
 ```
 
-`prediction_mode` 可选 `velocity`（预测速度场）或 `data`（预测 `x_end`）。模型参数直接挂在 `LiFlow`（`ppmat/models/liflow/liflow.py`）上而不包一层网络，使 state dict 与发布的 `best.pdparams` 权重键名一致。
+The model can predict either the velocity field (`prediction_mode: velocity`) or the end frame (`prediction_mode: data`). All model parameters are registered directly on `LiFlow`, so the state dict matches the released `best.pdparams`.
 
-数据加载使用 [`LiFlowCollator`](../../../ppmat/datasets/collate_fn.py)（三个配置的 `collate_fn` 均显式指定）：Paddle `DataLoader` 的 worker 协议只识别 sequence 与 mapping，原生 `Batch` 对象会被压成 0 个槽位导致 loader 产出 0 个 batch，因此该 collator 复用 `DefaultCollator` 的图拼接与 `edge_index` 偏移逻辑后返回纯 `dict`；全空边 batch 先用占位自环拼接、再在原位置清空，规避 `paddle.concat` 对空列表报错。
+At inference time, sampling starts from the initial structure plus a prior sample, integrates the propagator field from `t = 0` to `t = 1` with Euler or Heun steps, recentres the centre of mass, and optionally applies the corrector.
 
 ## Results
 
-以下结果均来自本仓库测试与实测记录，无外部引用值。
+The following results quantify cross-framework consistency between this PaddlePaddle implementation and the official PyTorch implementation, using identical initial weights, real inputs, neighbour graphs, pre-generated priors, flow times, batch order, and optimizer settings.
 
-| 项目 | 数据/权重 | 指标 | 结果 |
+### Numerical alignment
+
+| Check | Setting | Result |
+| --- | --- | --- |
+| Weight alignment | Official `P_universal.ckpt` converted to `best.pdparams` | 45/45 state-dict keys match element-wise |
+| Single forward pass | 200 atoms, 5130 edges, shared input and prior | Output max abs. difference `2.2e-6` (reference scale 3.23); loss abs. difference `9.5e-7` |
+| Gradients | Same batch, 40 parameter tensors | Max abs. difference `1.9e-6`, max relative difference `7.2e-7` |
+| Two training steps | Adam, learning rate `1e-3`, identical initial state | Loss abs. difference `9.5e-7` and `6.0e-8`; parameter update max abs. difference `8.2e-6` |
+
+### Sampling metrics
+
+Sampled with the official evaluation protocol (25 physical steps, 10 flow steps, Euler solver, seed 42) on an LGPS 1400 K trajectory. Both implementations consume the same pre-generated priors, so the differences reflect the implementation rather than sampling randomness.
+
+| Metric | PaddlePaddle | PyTorch | Relative difference |
 | --- | --- | --- | --- |
-| 推理跑通（公开权重） | `liflow_universal.zip`，空权重缓存 | 25 步轨迹 `(26, 4, 3)`，数值全部有限 | 通过 |
-| Paddle / PyTorch 数值对齐（模型输出） | `reference_model.npz`（PyTorch 2.5.1+cpu） | rtol=1e-5, atol=1e-6 | 通过 |
-| Paddle / PyTorch 数值对齐（中间层） | `reference_layers.npz` | rtol=2e-4, atol=2e-5 | 通过 |
-| 单元测试 | `test/fixtures/liflow/` | `pytest test/test_liflow_*.py test/test_save_load.py test/test_cinn_benchmark_scripts.py` | 94 passed, 2 skipped |
-| 真实数据推理与上游数值对齐（LGPS 1400 K 小样本） | 官方公开权重 `liflow_universal.zip` + 上游 `ckpt/P_universal.ckpt`，Zenodo LGPS 官方初始结构、`positions_1400K.npz` / `lattice.npy` / `element_index.npy` | 200 原子体系 5 步积分；`max\|Δr\| = 2.64e-4 Å`，MSD(Li) 7.6324315(Paddle) vs 7.6324291(PyTorch) | 通过（小样本，非完整复现） |
-| 真实数据结构指标（同上设置） | 同上，末帧配对分布（最小镜像、2–4 Å 首壳） | Li–Li / Li–P / Li–S 的平均键距 Paddle vs PyTorch | 3.2258081/3.2258115、3.3831053/3.3831050、3.0558127/3.0558123 Å，一致 |
+| MSD, Li | 188.834495 | 188.834746 | `1.3e-6` |
+| MSD, non-Li | 187.784673 | 187.784477 | `1.0e-6` |
+| RDF mean absolute error | 0.12926738 | 0.12926741 | `2.0e-7` |
 
-以上真实数据项只跑了一条 5 步轨迹（seed 42、200 原子），用于确认 Paddle 实现与上游在真实输入上给出同一结果，**不是论文级轨迹复现**，也不作为与参考 AIMD 的精度结论。
+These are single-trajectory consistency checks and are not a full statistical reproduction of the paper.
 
-仓库 YAML 的最小训练冒烟：`molecular_dynamics_integrator/train.py -c .../liflow_universal_propagator.yaml` 在 `test/fixtures/liflow/dataset_mini` 上跑完 1 个 epoch（train 11 步 + eval 11 步，`loss` 2.526769）并保存 `checkpoints/best`；推理配置用公开权重在 `example_data/initial_structure.npz` 上输出 `trajectory.npy` / `.xyz` / `run_metadata.json`。
+### Compiler performance
 
-推理输出文件：`trajectory.npy`（初始帧 + 25 步）、`trajectory.xyz`、`run_metadata.json`。
+Steady-state latency of the eager and CINN backends on identical weights, inputs, and precision (PaddlePaddle 3.1.0, single GPU, warmed up and synchronised; first-call compilation overhead excluded).
 
-发布的通用权重包：
+| Workload | Inference speed-up | Training speed-up | Output / gradient max abs. difference |
+| --- | --- | --- | --- |
+| 200 atoms, 5130 edges | 1.01x | 1.26x | `5.1e-6` / `2.4e-6` |
+| 800 atoms, 20520 edges | 1.60x | 1.69x | `6.8e-6` / `9.5e-7` |
+
+The speed-up grows with the workload size: compilation yields little benefit for the small single-cell system, while the 800-atom supercell exceeds 60% for both training and inference. The three configurations default to the eager backend because the atom and edge counts vary across batches during training; fixed-shape inference workloads can switch to CINN.
+
+## Get Started
+
+### Environment
+
+- Python 3.10
+- PaddlePaddle 3.1.0 with CUDA support
+
+### Pretrained weights
+
+The universal propagator checkpoint is released as a model package:
 
 ```bash
 wget https://paddle-org.bj.bcebos.com/paddlematerials/checkpoints/molecular_dynamics_integrator/liflow/liflow_universal.zip
 ```
 
-当前 BCE 上的公开包（下载后 SHA256 `b04bcc91ba67cc1044580da01525b6623324f1f2e465da4af3a609bf97714bc4`，652353 字节）是较早打包的扁平结构，条目为 `liflow_universal.yaml`、`checkpoints\best.json`、`checkpoints\best.pdparams`（Windows 反斜杠分隔），配置为旧的 `LiFlowDataset` 版本。仓库的包解析契约与 `docs/model_package.md` 要求 `<model_name>/<model_name>.yaml` 加 `<model_name>/checkpoints/best.pdparams`，因此已另行准备替换包，待维护者上传到同一 BCE 地址后生效：
-
-- 替换包 SHA256 `7638bbbd5e805927636213e88d4d7cc74a235d609a8d4f52347fd5910e506512`，651860 字节；
-- 条目为 `liflow_universal/liflow_universal.yaml`（内容等同本仓库的 `liflow_universal_propagator.yaml`）与 `liflow_universal/checkpoints/best.pdparams`，均为正斜杠路径；
-- `best.pdparams` 与当前公开包逐字节相同（SHA256 `cc9bab9341ab24eda9ccddf84c4bdad914240f73d3fa3d667f42c9491848353e`），45 个 state dict 键、174842 个 float32 参数，与上游 propagator 权重 `ckpt/P_universal.ckpt` 逐层一致；因此该包只发布 propagator，不含独立的 corrector 权重。
-
-在 BCE 更新之前，README 中的一键推理命令仍会命中上述当前公开包。
+The package contains the propagator configuration and `best.pdparams`, and is loaded through the standard model-package mechanism. The corrector is trained with the provided configuration and is not included in the released package.
 
 ### Training
 
 ```bash
-# propagator
+# Propagator
 python molecular_dynamics_integrator/train.py -c molecular_dynamics_integrator/liflow/configs/liflow_universal_propagator.yaml
-# corrector
+
+# Corrector
 python molecular_dynamics_integrator/train.py -c molecular_dynamics_integrator/liflow/configs/liflow_universal_corrector.yaml
 ```
 
 ### Validation
 
 ```bash
-python molecular_dynamics_integrator/train.py -c molecular_dynamics_integrator/liflow/configs/liflow_universal_propagator.yaml Global.do_eval=True Global.do_train=False Global.do_test=False Trainer.pretrained_model_path='your checkpoint path(*.pdparams)'
+python molecular_dynamics_integrator/train.py -c molecular_dynamics_integrator/liflow/configs/liflow_universal_propagator.yaml Global.do_eval=True Global.do_train=False Global.do_test=False Trainer.pretrained_model_path='your checkpoint path (*.pdparams)'
 ```
 
 ### Testing
 
 ```bash
-python molecular_dynamics_integrator/train.py -c molecular_dynamics_integrator/liflow/configs/liflow_universal_propagator.yaml Global.do_test=True Global.do_train=False Global.do_eval=False Trainer.pretrained_model_path='your checkpoint path(*.pdparams)'
+python molecular_dynamics_integrator/train.py -c molecular_dynamics_integrator/liflow/configs/liflow_universal_propagator.yaml Global.do_test=True Global.do_train=False Global.do_eval=False Trainer.pretrained_model_path='your checkpoint path (*.pdparams)'
 ```
 
 ### Prediction
 
 ```bash
-# 一键推理：自动下载权重，输入为结构文件（.npz，含 positions/atomic_numbers/lattice/element_index）
 python molecular_dynamics_integrator/predict.py -c molecular_dynamics_integrator/liflow/configs/liflow_universal_inference.yaml -i molecular_dynamics_integrator/liflow/example_data/initial_structure.npz -o output
-
-# 可选参数：--temperature <K> --steps <n> --flow_steps <n> --solver <euler|heun> --seed <int>
 ```
 
-MSD / RDF 评估使用 `molecular_dynamics_integrator/liflow/run_universal_evaluation.py` 对预测轨迹与参考轨迹计算均方位移和径向分布函数；当前结果为 LGPS 1400 K 官方测试帧上的小样本对比，不代表论文全量复现。
+The input is a `.npz` file containing `positions`, `atomic_numbers`, `lattice`, and `element_index`. Optional arguments are `--temperature`, `--steps`, `--flow_steps`, `--solver` (`euler` or `heun`), and `--seed`. Prediction writes `trajectory.npy` (initial frame plus the requested number of steps), `trajectory.xyz`, and `run_metadata.json`.
 
-## CINN execution
-
-`LiFlow` 本身不产生力或应力，因此没有 `paddle.grad` 需要跨编译边界拆分：用 `Execution.backend=cinn` 前向只需默认的 SOT 单次捕获即可。三个配置默认都是 eager 后端，因为训练时原子数与边数在每个 batch 之间都会变化，静态编译的收益不稳定。
-
-如需在推理配置上切到 CINN：
-
-```yaml
-Execution:
-  backend: cinn
-  __init_params__:
-    full_graph: false       # 默认；单次前向边界
-    dynamic_shape: true     # develop 默认；按首见形状编译并缓存
-```
-
-实测行为（`test/test_liflow_cinn_workflows.py`）：编译缓存按后端模式只编译一次、重复调用复用；`state_dict` 键名与 eager 一致，预训练权重可直接加载。LiFlow 权重包未纳入 CINN benchmark 矩阵（与 `infgcn_*` 同样只发布权重）。详见 [CINN execution backend](../../../docs/cinn.md)。
+The MSD and RDF metrics are computed by `molecular_dynamics_integrator/liflow/run_universal_evaluation.py`, which compares a predicted trajectory with a reference trajectory.
 
 ## License
 
-原实现为 MIT License（Copyright (c) 2024 Learning Matter @ MIT）。仓库未单独放置第三方 License 文件，按本仓库惯例，MIT 版权与许可声明以文件头形式随移植代码保留，涉及文件：`ppmat/models/liflow/`（`dual_painn.py`、`geometry.py`、`layers.py`、`liflow.py`、`prior.py`、`__init__.py`）、`ppmat/datasets/liflow_dataset.py`、`ppmat/datasets/liflow_noised_frame_dataset.py`、`ppmat/metrics/liflow_metric.py`、`molecular_dynamics_integrator/train.py`、`molecular_dynamics_integrator/predict.py`、`molecular_dynamics_integrator/evaluate.py`、`molecular_dynamics_integrator/liflow/run_universal_evaluation.py`。各文件头部格式为：
-
-```
-# This code is ported from https://github.com/learningmatter-mit/liflow
-#
-# Copyright (c) 2024 Learning Matter @ MIT
-# Licensed under the MIT License:
-#     https://github.com/learningmatter-mit/liflow/blob/main/LICENSE
-```
+The original implementation is released under the MIT License (Copyright (c) 2024 Learning Matter @ MIT). The MIT copyright and license notice is retained in the header of each ported source file, including `ppmat/models/liflow/`, `ppmat/datasets/liflow_dataset.py`, `ppmat/datasets/liflow_noised_frame_dataset.py`, `ppmat/metrics/liflow_metric.py`, `molecular_dynamics_integrator/train.py`, `molecular_dynamics_integrator/predict.py`, `molecular_dynamics_integrator/evaluate.py`, and `molecular_dynamics_integrator/liflow/run_universal_evaluation.py`.
 
 ## Citation
 
