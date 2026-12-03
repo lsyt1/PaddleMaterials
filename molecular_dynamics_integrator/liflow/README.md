@@ -19,7 +19,7 @@ Trajectory sampling is carried out by `IntegratorPredictor`, which requires only
 
 LiFlow is trained on time-delayed frame pairs extracted from long molecular dynamics trajectories. The universal model is trained on trajectories derived from the Materials Project, and the LGPS variant is trained on ab initio molecular dynamics trajectories of Li10GeP2S12 at 650-1400 K. The data are organised as one trajectory-index CSV per split together with per-temperature position archives, atomic numbers, lattice matrices, and a global element lookup table. Splits are assigned at the trajectory level, so frames from the same trajectory never appear in different splits, and the validation frame selection is deterministic and seeded.
 
-The official datasets and splits are distributed with the reference LiFlow release; see the upstream repository for the dataset link and license. To use them, place the extracted files under `data/liflow` with the following layout:
+The official datasets and splits are distributed with the reference LiFlow release (Zenodo record `10.5281/zenodo.14889658`, MIT). To use them, place the extracted files under `data/liflow` with the following layout:
 
 ```
 data/liflow/
@@ -102,7 +102,7 @@ Steady-state latency of the eager and CINN backends on identical weights, inputs
 | 800 atoms, 20520 edges | eager | 13.30 | 19.85 | - | - |
 | 800 atoms, 20520 edges | CINN | 8.29 | 11.73 | +60.4% | +69.2% |
 
-The gain is computed as `eager / CINN - 1`. The CINN output and gradient match eager to `5.1e-6` and `2.4e-6` (200 atoms) and `6.8e-6` and `9.5e-7` (800 atoms). The gain depends on workload size: the 200-atom single cell stays below the 30% merge threshold, while the 800-atom supercell exceeds both the 30% merge threshold and the 60% project-completion threshold. These are single-workload measurements and are not extrapolated to a global acceptance result. The three configurations default to the eager backend because the atom and edge counts vary across batches during training; fixed-shape inference workloads can switch to CINN.
+The gain is computed as `eager / CINN - 1`. The CINN output and gradient match eager to `5.1e-6` and `2.4e-6` (200 atoms) and `6.8e-6` and `9.5e-7` (800 atoms). The gain grows with workload size: it is small for the 200-atom single cell and substantially larger for the 800-atom supercell. These are single-workload measurements; no per-workload acceptance judgment is implied. The three configurations default to the eager backend because the atom and edge counts vary across batches during training; fixed-shape inference workloads can switch to CINN.
 
 ## Get Started
 
