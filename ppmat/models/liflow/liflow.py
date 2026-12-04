@@ -26,6 +26,7 @@ from typing import Any
 import numpy as np
 import paddle
 
+from ppmat.losses.mse_loss import MSELoss
 from ppmat.models.common.runtime import RuntimeMixin
 from ppmat.models.common.runtime import runtime_boundary
 from ppmat.models.liflow.dual_painn import DualPaiNN
@@ -55,11 +56,6 @@ def _expand_to_nodes(value: Any, batch_index: paddle.Tensor, num_nodes: int):
     if value.numel() == 1:
         return value.expand([num_nodes])
     return value[batch_index]
-
-
-def _velocity_loss(prediction: paddle.Tensor, label: paddle.Tensor) -> paddle.Tensor:
-    # Reference ``FlowModule.compute_loss``: sum over xyz, mean over nodes.
-    return paddle.mean(paddle.sum((prediction - label) ** 2, axis=-1))
 
 
 class LiFlow(RuntimeMixin, DualPaiNN):
@@ -93,6 +89,7 @@ class LiFlow(RuntimeMixin, DualPaiNN):
             ref_temp=ref_temp,
         )
         self._init_runtime(execution_backend, runtime_options)
+        self.loss_fn = MSELoss(reduction="sum")
         if prediction_mode not in {"velocity", "data"}:
             raise ValueError("prediction_mode must be 'velocity' or 'data'")
         self.prediction_mode = prediction_mode
@@ -178,7 +175,7 @@ class LiFlow(RuntimeMixin, DualPaiNN):
         if return_prediction:
             result["pred_dict"][pred_key] = prediction
         if return_loss:
-            loss = _velocity_loss(prediction, label)
+            loss = self.loss_fn(prediction, label) / num_nodes
             result["loss_dict"][pred_key] = loss
             result["loss_dict"]["loss"] = loss
         return result

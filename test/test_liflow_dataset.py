@@ -14,9 +14,9 @@
 
 """LiFlow dataset, sampling and collation tests.
 
-The propagator dataset (``LiFlowDataset``, reference ``TimeDelayedPairDataset``)
-and the corrector dataset (``NoisedFrameDataset``) are independent classes.
-Both return plain PaddleMaterials ``Data`` objects that batch through
+The corrector dataset (``NoisedFrameDataset``) specializes the propagator
+dataset (``LiFlowDataset``, reference ``TimeDelayedPairDataset``). Both return
+plain PaddleMaterials ``Data`` objects that batch through
 ``LiFlowCollator``, which returns the collated fields as a plain ``dict``.
 """
 
@@ -33,7 +33,7 @@ from ppmat.datasets.collate_fn import DefaultCollator
 from ppmat.datasets.collate_fn import LiFlowCollator
 from ppmat.datasets.geometric_data_type.data import Data
 from ppmat.datasets.liflow_dataset import LiFlowDataset
-from ppmat.datasets.liflow_noised_frame_dataset import NoisedFrameDataset
+from ppmat.datasets.liflow_dataset import NoisedFrameDataset
 from ppmat.models.liflow.prior import AdaptiveMaxwellBoltzmannPrior
 from ppmat.models.liflow.prior import MaxwellBoltzmannPrior
 from ppmat.models.liflow.prior import UniformScaleNormalPrior
@@ -88,7 +88,7 @@ def test_propagator_endpoints_are_time_delayed_frames(mini_dataset_path):
         sample = dataset[idx]
         row = dataset._df.iloc[idx]
         trajectory = np.asarray(
-            dataset._get_positions(float(row["temp"]))[str(row["name"])]
+            dataset._get_positions(str(row["name"]), float(row["temp"]))[str(row["name"])]
         )
         start = _as_numpy(sample["start_positions"])
         end = _as_numpy(sample["end_positions"])
@@ -106,7 +106,7 @@ def test_corrector_uses_clean_frame_and_noise_only(mini_dataset_path):
     sample = dataset[0]
     row = dataset._df.iloc[0]
     trajectory = np.asarray(
-        dataset._get_positions(float(row["temp"]))[str(row["name"])]
+        dataset._get_positions(str(row["name"]), float(row["temp"]))[str(row["name"])]
     )
     clean = _as_numpy(sample["end_positions"])
     noisy = _as_numpy(sample["start_positions"])

@@ -42,7 +42,7 @@ def _write_xyz(path: str, trajectory: np.ndarray, atomic_numbers: np.ndarray):
 def _build_registered(model_name: str):
     from ppmat.models import build_model_from_name
 
-    model, _ = build_model_from_name(model_name, strict_weights=True)
+    model, _ = build_model_from_name(model_name)
     return model
 
 
@@ -159,7 +159,7 @@ def main() -> None:
         element_index=element_index,
         scale_Li_index=prior_Li,
         scale_frame_index=prior_frame,
-        execution_backend=config.get("Execution", {}).get("backend", None),
+        execution_backend=(config.get("Execution") or {}).get("backend"),
     )
 
     trajectory = predictor.run(

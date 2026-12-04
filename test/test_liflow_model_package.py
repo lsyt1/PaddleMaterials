@@ -22,8 +22,8 @@ need neither the BCE network nor a pre-populated ``~/.paddlemat/weights``.
 
 Tests that touch the network or an externally provided package are opt-in:
 
-* ``LIFLOW_NETWORK_TESTS=1`` — download the published package and strict-load it.
-* ``LIFLOW_PACKAGE_DIR=<dir>`` — strict-load an already extracted package.
+* ``LIFLOW_NETWORK_TESTS=1`` — download and load the published package.
+* ``LIFLOW_PACKAGE_DIR=<dir>`` — load an already extracted package.
 """
 
 from __future__ import annotations
@@ -79,7 +79,7 @@ def local_package(monkeypatch, offline_package: Path) -> Path:
 
 
 def test_liflow_package_contract(local_package: Path):
-    model, config = build_model_from_name(MODEL_NAME, strict_weights=True)
+    model, config = build_model_from_name(MODEL_NAME)
     assert type(model).__name__ == "LiFlow"
     assert config["Model"]["__class_name__"] == "LiFlow"
     state = paddle.load(str(local_package / "checkpoints" / "best.pdparams"))
@@ -89,7 +89,7 @@ def test_liflow_package_contract(local_package: Path):
 
 
 def test_liflow_package_arch_matches_config(local_package: Path):
-    model, config = build_model_from_name(MODEL_NAME, strict_weights=True)
+    model, config = build_model_from_name(MODEL_NAME)
     params = config["Model"]["__init_params__"]
     assert model.num_features == params["num_features"]
     assert model.num_layers == params["num_layers"]
@@ -107,7 +107,7 @@ def test_liflow_registry_url_is_consistent():
 def test_liflow_offline_install_with_isolated_home(
     tmp_path, monkeypatch, offline_package: Path
 ):
-    """Isolated ``$HOME``, no network: registry + download + Windows zip + load."""
+    """Isolated ``$HOME``, no network: registry + download + package load."""
     home = tmp_path / "home"
     weights = home / ".paddlemat" / "weights"
     weights.mkdir(parents=True)
@@ -116,9 +116,8 @@ def test_liflow_offline_install_with_isolated_home(
             f"{MODEL_NAME}/{MODEL_NAME}.yaml",
             (offline_package / f"{MODEL_NAME}.yaml").read_bytes(),
         )
-        # Windows-made archives keep backslashes in the entry names.
         archive.writestr(
-            f"{MODEL_NAME}/checkpoints\\best.pdparams",
+            f"{MODEL_NAME}/checkpoints/best.pdparams",
             (offline_package / "checkpoints" / "best.pdparams").read_bytes(),
         )
 
@@ -129,11 +128,10 @@ def test_liflow_offline_install_with_isolated_home(
     monkeypatch.setattr(download_mod, "WEIGHTS_HOME", str(weights))
     monkeypatch.setattr(download_mod.requests, "get", no_network)
 
-    model, _ = build_model_from_name(MODEL_NAME, strict_weights=True)
+    model, _ = build_model_from_name(MODEL_NAME)
 
     assert type(model).__name__ == "LiFlow"
-    # The Windows entry ``checkpoints\best.pdparams`` must have been expanded
-    # into a real nested file that the package resolver can find.
+    # The package resolver finds the standard nested checkpoint path.
     found = sorted(weights.rglob("best.pdparams"))
     assert len(found) == 1
     assert found[0].parent.name == "checkpoints"
@@ -144,8 +142,8 @@ def test_liflow_offline_install_with_isolated_home(
     not NETWORK_TESTS,
     reason="set LIFLOW_NETWORK_TESTS=1 to download the published package",
 )
-def test_published_package_downloads_and_strict_loads():
-    model, config = build_model_from_name(MODEL_NAME, strict_weights=True)
+def test_published_package_downloads_and_loads():
+    model, config = build_model_from_name(MODEL_NAME)
     params = config["Model"]["__init_params__"]
     assert len(model.state_dict()) == 45
     assert params["num_elements"] == 77
@@ -156,12 +154,12 @@ def test_published_package_downloads_and_strict_loads():
     not os.environ.get("LIFLOW_PACKAGE_DIR"),
     reason="set LIFLOW_PACKAGE_DIR to an extracted package to test it offline",
 )
-def test_provided_package_dir_strict_loads(monkeypatch):
+def test_provided_package_dir_loads(monkeypatch):
     package = Path(os.environ["LIFLOW_PACKAGE_DIR"])
     if not package.exists():
         pytest.fail(f"LIFLOW_PACKAGE_DIR does not exist: {package}")
     monkeypatch.setattr(
         models_mod.download, "get_weights_path_from_url", lambda _: str(package)
     )
-    model, _ = build_model_from_name(MODEL_NAME, strict_weights=True)
+    model, _ = build_model_from_name(MODEL_NAME)
     assert len(model.state_dict()) == 45

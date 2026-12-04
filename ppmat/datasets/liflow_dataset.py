@@ -12,15 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# This code is ported from https://github.com/learningmatter-mit/liflow
-#
-# Copyright (c) 2024 Learning Matter @ MIT
-# Licensed under the MIT License:
-#     https://github.com/learningmatter-mit/liflow/blob/main/LICENSE
-
 from __future__ import annotations
 
+import os
 import os.path as osp
+import pickle
 from pathlib import Path
 
 import numpy as np
@@ -32,11 +28,16 @@ from paddle.io import Dataset
 from ppmat.datasets.geometric_data_type.data import Data
 from ppmat.models.liflow.geometry import get_neighbor_list_batch
 from ppmat.models.liflow.prior import AdaptiveMaxwellBoltzmannPrior
+from ppmat.models.liflow.prior import MaxwellBoltzmannPrior
 from ppmat.models.liflow.prior import Prior
+from ppmat.models.liflow.prior import UniformScaleNormalPrior
 from ppmat.utils import download
 from ppmat.utils import logger
 
-__all__ = ["LiFlowDataset", "LiFlowTrajectoryDataset", "VALIDATION_TIMES"]
+# This dataset follows https://github.com/learningmatter-mit/liflow.
+# Copyright (c) 2024 Learning Matter @ MIT, under the MIT License.
+
+__all__ = ["LiFlowDataset", "NoisedFrameDataset", "VALIDATION_TIMES"]
 
 _INDEX_COLUMNS = {
     "name",
@@ -53,53 +54,48 @@ _INDEX_COLUMNS = {
 VALIDATION_TIMES = np.linspace(0.0, 1.0, 11, dtype=np.float32)
 
 
-class LiFlowTrajectoryDataset(Dataset):
-    """Shared file layout, caching and sampling policy for LiFlow datasets.
+class LiFlowDataset(Dataset):
+    """LiFlow propagator dataset.
 
-    Both LiFlow training datasets read the same trajectory archive:
+    The dataset root contains ``train.csv``, ``val.csv`` and ``test.csv``. Each
+    CSV has columns ``name``, ``temp``, ``t_start``, ``t_end``, ``prior_Li``,
+    ``prior_frame`` and ``comp``. ``element_index.npy`` is an integer lookup
+    table. ``atomic_numbers.npy`` and ``lattice.npy`` are pickled dictionaries
+    saved with NumPy, keyed by sample name, containing respectively an integer
+    array and a ``[3, 3]`` float array. Trajectories are either stored per sample
+    at ``{root}/{name}/{name}.npz`` or in ``positions_{temp}K.npz`` keyed by
+    sample name. Position arrays have shape ``[n_frames, n_atoms, 3]``. A
+    per-sample NPZ may also provide ``atomic_numbers`` (or ``z``) and
+    ``lattice``. A split CSV path may be passed in place of the dataset root.
 
-    ``{split}.csv``
-        One row per ``(name, temp, t_start, t_end, prior_Li, prior_frame,
-        comp)``; ``name`` indexes ``atomic_numbers.npy`` / ``lattice.npy`` and
-        the trajectory arrays.
-    ``element_index.npy``
-        Atomic number -> element embedding index table used by ``DualPaiNN``.
-    ``atomic_numbers.npy`` / ``lattice.npy``
-        Pickled ``dict`` keyed by ``name``.
-    ``positions_{T}K.npz``
-        ``dict`` of ``name -> float32 [n_frames, n_atoms, 3]`` trajectories per
-        temperature ``T``.
+    The CSV index and static data are cached as ``dataset.pkl`` under
+    ``{root}_cache/{split}`` by default, or under ``cache_path`` when supplied.
+    Time windows, flow times, priors and noise are sampled dynamically and are
+    never cached as training samples.
 
-    Only the raw arrays are cached (optionally in memory).  Time windows,
-    flow times, priors and noise are sampled on **every** ``__getitem__`` for
-    the train split; freezing them in a per-sample cache would turn the
-    stochastic flow-matching objective into a fixed one and change the trained
-    model.  The validation split reuses one deterministic draw per row for
-    ``num_validation_times`` evenly spaced flow times, following the reference
-    ``FlowModule.validation_step``.
-
-    Subclasses implement :meth:`_build_pair` and provide a default prior.
+    Validation draws are deterministic per row. All configured flow times for
+    a row share the same sampled frame pair and prior.
 
     Args:
-        path: Directory with the files listed above.  When it does not exist
-            and ``url`` is given, the archive is downloaded with
-            :func:`ppmat.utils.download`.
-        split: One of ``"train"``, ``"val"``, ``"test"``.
-        time_delay_steps: Frame gap used by the propagator window and by the
-            corrector's ``skip_steps``.
+        path: Dataset directory containing the split CSV and data files.
+        split: One of ``"train"``, ``"val"`` or ``"test"``.
+        time_delay_steps: Frame gap between ``start`` and ``end``.
         cutoff: Neighbour-list cutoff in Angstrom.
         periodic: Whether to use periodic boundary conditions.
+        neighbor_list_both_ends: Build neighbours from both frames.
         seed: Seed for the deterministic validation draw.
-        in_memory: Load every ``positions_{T}K.npz`` into memory.
-        num_validation_times: Flow times evaluated per validation sample
-            (reference default: 11).
-        prior: Prior override; subclass dependent.
-        url: Dataset archive URL.  ``md5`` is required together with it.  No
-            default URL is provided: the LiFlow training archive is not hosted
-            by PaddleMaterials, so a missing ``path`` is an error rather than a
-            silent download attempt.
-        md5: MD5 checksum of the archive.
+        in_memory: Load trajectory arrays into memory.
+        num_validation_times: Flow times evaluated per validation sample.
+        prior: Optional prior override.
+        cache_path: Directory used to cache the CSV index and static data.
+        overwrite: Rebuild the dataset cache when it exists.
+        url: Dataset archive URL when ``path`` is unavailable.
+        md5: Archive checksum required with ``url``.
     """
+
+    name = "liflow"
+    url = None
+    md5 = None
 
     def __init__(
         self,
@@ -109,10 +105,13 @@ class LiFlowTrajectoryDataset(Dataset):
         time_delay_steps: int = 100,
         cutoff: float = 5.0,
         periodic: bool = True,
+        neighbor_list_both_ends: bool = False,
         seed: int = 42,
         in_memory: bool = False,
         num_validation_times: int = 11,
         prior: Prior | None = None,
+        cache_path: str | None = None,
+        overwrite: bool = False,
         url: str | None = None,
         md5: str | None = None,
     ):
@@ -128,6 +127,7 @@ class LiFlowTrajectoryDataset(Dataset):
         self.time_delay_steps = int(time_delay_steps)
         self.cutoff = float(cutoff)
         self.periodic = bool(periodic)
+        self.neighbor_list_both_ends = bool(neighbor_list_both_ends)
         self.seed = int(seed)
         self.in_memory = bool(in_memory)
         self.num_validation_times = int(num_validation_times)
@@ -138,30 +138,36 @@ class LiFlowTrajectoryDataset(Dataset):
         self.prior = prior if prior is not None else self._default_prior()
 
         self.path = self._resolve_path(path, url, md5)
-        self._load_index()
-        self._load_static_data()
-        self._load_position_files()
+        if cache_path is None:
+            cache_path = osp.join(
+                str(self.path) + "_cache", split
+            )
+        self.cache_path = Path(cache_path)
+        cache_file = self.cache_path / "dataset.pkl"
+        if cache_file.exists() and not overwrite:
+            data = self.load_from_cache(cache_file)
+        else:
+            data = self.read_data()
+            os.makedirs(self.cache_path, exist_ok=True)
+            self.save_to_cache(cache_file, data)
+
+        self._df = data["df"]
+        self.sample_ids = [str(name) for name in self._df["name"]]
+        self.element_index = data["element_index"]
+        self._atomic_numbers = data["atomic_numbers"]
+        self._lattice = data["lattice"]
+        self._row_position_files = data["row_position_files"]
+        self._position_files = data["position_files"]
+        self._positions: dict[str, object] = {}
+        if self.in_memory:
+            for name, position_path in self._row_position_files.items():
+                self._positions[name] = dict(np.load(position_path))
+            for temp, position_path in self._position_files.items():
+                self._positions[str(temp)] = dict(np.load(position_path))
 
     def _default_prior(self) -> Prior:
-        raise NotImplementedError
+        return AdaptiveMaxwellBoltzmannPrior()
 
-    def _build_pair(
-        self,
-        *,
-        name: str,
-        row,
-        trajectory,
-        atomic_numbers: np.ndarray,
-        masses: np.ndarray,
-        temperature: float,
-        rng: np.random.Generator,
-    ) -> dict:
-        """Return ``start``/``end``/``prior``/``neighbor_positions``."""
-        raise NotImplementedError
-
-    # ------------------------------------------------------------------
-    # data loading / serialization
-    # ------------------------------------------------------------------
     @staticmethod
     def _resolve_path(path: str, url: str | None, md5: str | None) -> Path:
         if osp.exists(path):
@@ -169,17 +175,16 @@ class LiFlowTrajectoryDataset(Dataset):
         if url is None:
             raise FileNotFoundError(
                 f"LiFlow data directory {path!r} does not exist and no download "
-                "URL was provided.  Download the trajectory archive from the "
+                "URL was provided. Download the trajectory archive from the "
                 "original LiFlow release and point `path` at the extracted "
                 "directory, or pass `url` and `md5` explicitly."
             )
         if md5 is None:
             raise ValueError("`md5` is required when `url` is provided.")
         logger.message(f"LiFlow data not found at {path!r}; downloading from {url}.")
-        root = download.get_datasets_path_from_url(url, md5)
-        return Path(root)
+        return Path(download.get_datasets_path_from_url(url, md5))
 
-    def _load_index(self) -> None:
+    def read_data(self) -> dict:
         csv_path = self.path / f"{self.split}.csv"
         if not csv_path.exists():
             raise FileNotFoundError(f"Missing split index: {csv_path}")
@@ -187,38 +192,65 @@ class LiFlowTrajectoryDataset(Dataset):
         missing = _INDEX_COLUMNS - set(df.columns)
         if missing:
             raise ValueError(f"{csv_path} is missing index columns: {sorted(missing)}")
-        self._df = df.reset_index(drop=True)
-        self.sample_ids = [str(name) for name in self._df["name"]]
+        df = df.reset_index(drop=True)
 
-    def _load_static_data(self) -> None:
-        self.element_index = np.load(self.path / "element_index.npy")
-        with open(self.path / "atomic_numbers.npy", "rb") as handle:
-            self._atomic_numbers = np.load(handle, allow_pickle=True).item()
-        with open(self.path / "lattice.npy", "rb") as handle:
-            self._lattice = np.load(handle, allow_pickle=True).item()
+        element_index = np.load(self.path / "element_index.npy")
+        atomic_numbers_path = self.path / "atomic_numbers.npy"
+        lattice_path = self.path / "lattice.npy"
+        atomic_numbers = {}
+        lattice = {}
+        if atomic_numbers_path.exists():
+            with open(atomic_numbers_path, "rb") as handle:
+                atomic_numbers = np.load(handle, allow_pickle=True).item()
+        if lattice_path.exists():
+            with open(lattice_path, "rb") as handle:
+                lattice = np.load(handle, allow_pickle=True).item()
 
-    def _load_position_files(self) -> None:
-        self._position_files: dict[float, Path] = {}
-        self._positions: dict[float, object] = {}
-        for temp in sorted({float(t) for t in self._df["temp"]}):
-            position_path = self.path / f"positions_{int(temp)}K.npz"
-            if not position_path.exists():
-                raise FileNotFoundError(f"Missing trajectory file: {position_path}")
-            self._position_files[temp] = position_path
-            if self.in_memory:
-                self._positions[temp] = dict(np.load(position_path))
+        row_position_files = {}
+        position_files = {}
+        for row in df.itertuples(index=False):
+            name = str(row.name)
+            sample_path = self.path / name / f"{name}.npz"
+            if sample_path.exists():
+                row_position_files[name] = sample_path
+            else:
+                temp = float(row.temp)
+                position_path = self.path / f"positions_{int(temp)}K.npz"
+                if not position_path.exists():
+                    raise FileNotFoundError(f"Missing trajectory file: {sample_path}")
+                position_files[temp] = position_path
 
-    def _get_positions(self, temp: float):
-        temp = float(temp)
-        if temp not in self._positions:
-            # ``np.load`` on ``.npz`` returns a lazy ``NpzFile``; it is opened
-            # once per process and reused across samples.
-            self._positions[temp] = np.load(self._position_files[temp])
-        return self._positions[temp]
+        return {
+            "df": df,
+            "element_index": element_index,
+            "atomic_numbers": atomic_numbers,
+            "lattice": lattice,
+            "row_position_files": row_position_files,
+            "position_files": position_files,
+        }
+
+    @staticmethod
+    def save_to_cache(cache_path: str | Path, data) -> None:
+        with open(cache_path, "wb") as handle:
+            pickle.dump(data, handle)
+
+    @staticmethod
+    def load_from_cache(cache_path: str | Path):
+        with open(cache_path, "rb") as handle:
+            return pickle.load(handle)
+
+    def _get_positions(self, name: str, temp: float):
+        if name in self._row_position_files:
+            key = name
+            position_path = self._row_position_files[name]
+        else:
+            key = str(float(temp))
+            position_path = self._position_files[float(temp)]
+        if key not in self._positions:
+            self._positions[key] = np.load(position_path)
+        return self._positions[key]
 
     def __getstate__(self) -> dict:
-        # ``NpzFile`` handles cannot be pickled into DataLoader workers.  Drop
-        # them and reopen lazily in the worker process.
         state = self.__dict__.copy()
         if not self.in_memory:
             state["_positions"] = {}
@@ -227,9 +259,6 @@ class LiFlowTrajectoryDataset(Dataset):
     def __setstate__(self, state: dict) -> None:
         self.__dict__.update(state)
 
-    # ------------------------------------------------------------------
-    # dataset protocol
-    # ------------------------------------------------------------------
     def __len__(self) -> int:
         if self.split == "val":
             return len(self._df) * self.num_validation_times
@@ -243,28 +272,33 @@ class LiFlowTrajectoryDataset(Dataset):
         if self.split == "val":
             row_idx = idx // self.num_validation_times
             time_idx = idx % self.num_validation_times
-            # Deterministic per-row RNG: all flow times of one row share the
-            # same (start, end, prior) pair, as in the reference validation.
             rng = np.random.default_rng(self.seed + row_idx)
             flow_time = float(self.validation_times[time_idx])
         else:
             row_idx = idx
-            # Draw from the global NumPy RNG so that
-            # ``ppmat.datasets.worker_init_fn`` gives every DataLoader worker a
-            # different stream (a per-dataset ``default_rng`` would be cloned
-            # identically into all workers).
             rng = np.random.default_rng(np.random.randint(0, 2**31 - 1))
             flow_time = float(rng.uniform(0.0, 1.0))
 
         row = self._df.iloc[row_idx]
         name = str(row["name"])
         temp = float(row["temp"])
-        atomic_numbers = np.asarray(self._atomic_numbers[name], dtype=np.int64)
+        position_data = self._get_positions(name, temp)
+        if name in position_data:
+            trajectory = position_data[name]
+        elif "positions" in position_data:
+            trajectory = position_data["positions"]
+        else:
+            trajectory = position_data["R"]
+        atomic_numbers = self._atomic_numbers.get(name)
+        if atomic_numbers is None:
+            atomic_numbers = position_data.get("atomic_numbers", position_data.get("z"))
+        atomic_numbers = np.asarray(atomic_numbers, dtype=np.int64)
         elements = np.asarray(self.element_index[atomic_numbers], dtype=np.int64)
         masses = self.atomic_masses[atomic_numbers]
-        trajectory = self._get_positions(temp)[name]
-        lattice = np.asarray(self._lattice[name], dtype=np.float64)
-
+        lattice = self._lattice.get(name)
+        if lattice is None:
+            lattice = position_data["lattice"]
+        lattice = np.asarray(lattice, dtype=np.float64)
         pair = self._build_pair(
             name=name,
             row=row,
@@ -278,10 +312,8 @@ class LiFlowTrajectoryDataset(Dataset):
         start_positions = pair["start_positions"]
         end_positions = pair["end_positions"]
         prior = pair["prior"]
-        neighbor_positions = pair["neighbor_positions"]
-
         edge_index, shifts = get_neighbor_list_batch(
-            positions_batch=neighbor_positions,
+            positions_batch=pair["neighbor_positions"],
             lattice=lattice,
             cutoff=self.cutoff,
             periodic=self.periodic,
@@ -303,69 +335,6 @@ class LiFlowTrajectoryDataset(Dataset):
             name=name,
         )
 
-
-class LiFlowDataset(LiFlowTrajectoryDataset):
-    """Propagator dataset (reference ``TimeDelayedPairDataset``).
-
-    ``start``/``end`` are two frames separated by ``time_delay_steps`` inside
-    ``[t_start, t_end)`` and the prior is an
-    :class:`AdaptiveMaxwellBoltzmannPrior` driven by the ``prior_Li`` /
-    ``prior_frame`` columns of the split index.  The flow-matching target is::
-
-        x_0 = start + prior
-        x_t = (1 - t) * x_0 + t * end
-        velocity = end - x_0
-
-    Args:
-        path: Dataset directory (see :class:`LiFlowTrajectoryDataset`).
-        split: ``"train"``, ``"val"`` or ``"test"``.
-        time_delay_steps: Frame gap between ``start`` and ``end``.
-        cutoff: Neighbour-list cutoff in Angstrom.
-        periodic: Whether to use periodic boundary conditions.
-        neighbor_list_both_ends: If True the neighbour list is the union of the
-            start and end frames (reference default: False).
-        seed: Seed for the deterministic validation draw.
-        in_memory: Cache the raw trajectory arrays in memory.
-        num_validation_times: Flow times per validation sample.
-        prior: Optional prior override (default ``AdaptiveMaxwellBoltzmannPrior``).
-        url: Optional archive URL (``md5`` required).  No default URL.
-        md5: Archive checksum.
-    """
-
-    def __init__(
-        self,
-        path: str,
-        split: str = "train",
-        *,
-        time_delay_steps: int = 100,
-        cutoff: float = 5.0,
-        periodic: bool = True,
-        neighbor_list_both_ends: bool = False,
-        seed: int = 42,
-        in_memory: bool = False,
-        num_validation_times: int = 11,
-        prior: Prior | None = None,
-        url: str | None = None,
-        md5: str | None = None,
-    ):
-        self.neighbor_list_both_ends = bool(neighbor_list_both_ends)
-        super().__init__(
-            path=path,
-            split=split,
-            time_delay_steps=time_delay_steps,
-            cutoff=cutoff,
-            periodic=periodic,
-            seed=seed,
-            in_memory=in_memory,
-            num_validation_times=num_validation_times,
-            prior=prior,
-            url=url,
-            md5=md5,
-        )
-
-    def _default_prior(self) -> Prior:
-        return AdaptiveMaxwellBoltzmannPrior()
-
     def _build_pair(
         self,
         *,
@@ -381,7 +350,7 @@ class LiFlowDataset(LiFlowTrajectoryDataset):
         t_end = int(row["t_end"])
         if t_end - t_start <= self.time_delay_steps:
             raise ValueError(
-                f"{name}: trajectory window [{t_start}, {t_end}) is shorter "
+                f"{row['name']}: trajectory window [{t_start}, {t_end}) is shorter "
                 f"than time_delay_steps={self.time_delay_steps}."
             )
         start_time = int(rng.integers(t_start, t_end - self.time_delay_steps))
@@ -407,4 +376,120 @@ class LiFlowDataset(LiFlowTrajectoryDataset):
             "end_positions": end_positions,
             "prior": np.asarray(prior, dtype=np.float32),
             "neighbor_positions": neighbor_positions,
+        }
+
+
+class NoisedFrameDataset(LiFlowDataset):
+    """Corrector dataset using one clean trajectory frame plus sampled noise.
+
+    **Data Format**
+    The dataset root contains ``train.csv``, ``val.csv`` and ``test.csv``. Each
+    split CSV has the columns ``name``, ``temp``, ``t_start``, ``t_end``,
+    ``prior_Li``, ``prior_frame`` and ``comp``. ``element_index.npy`` maps atomic
+    numbers to model element indices. Optional ``atomic_numbers.npy`` and
+    ``lattice.npy`` files contain NumPy-pickled dictionaries keyed by sample
+    name. Trajectories are stored either in per-sample files at
+    ``{root}/{name}/{name}.npz`` or in ``positions_{temp}K.npz`` files keyed by
+    sample name. A trajectory NPZ provides positions, atomic numbers (``z`` is
+    also accepted) and lattice data when those values are not in the root files.
+
+    The CSV index and static data are cached as ``dataset.pkl`` under
+    ``{root}_cache/{split}`` by default, or under ``cache_path`` when supplied.
+    With ``in_memory=True``, trajectory arrays are loaded during initialization;
+    otherwise they are loaded on demand and released from worker state when the
+    dataset is serialized.
+
+    For each sample, a trajectory frame is selected at least
+    ``time_delay_steps`` after the start of its CSV window. That clean frame is
+    the target, while the input frame is formed by adding sampled noise.
+
+    Args:
+        path: Dataset directory containing the split CSV and data files.
+        split: One of ``"train"``, ``"val"`` or ``"test"``.
+        time_delay_steps: Minimum offset from the window start for frame sampling.
+        cutoff: Neighbour-list cutoff in Angstrom.
+        periodic: Whether to use periodic boundary conditions.
+        seed: Seed for the deterministic validation draw.
+        in_memory: Load trajectory arrays into memory.
+        num_validation_times: Flow times per validation sample.
+        prior: Optional prior override.
+        noise: Optional noise override.
+        cache_path: Directory used to cache the CSV index and static data.
+        overwrite: Rebuild the dataset cache when it exists.
+        url: Optional archive URL (``md5`` required). No default URL.
+        md5: Archive checksum.
+    """
+
+    def __init__(
+        self,
+        path: str,
+        split: str = "train",
+        *,
+        time_delay_steps: int = 100,
+        cutoff: float = 5.0,
+        periodic: bool = True,
+        seed: int = 42,
+        in_memory: bool = False,
+        num_validation_times: int = 11,
+        prior: Prior | None = None,
+        noise: Prior | None = None,
+        cache_path: str | None = None,
+        overwrite: bool = False,
+        url: str | None = None,
+        md5: str | None = None,
+    ):
+        self.noise = noise if noise is not None else UniformScaleNormalPrior(scale=0.25)
+        super().__init__(
+            path=path,
+            split=split,
+            time_delay_steps=time_delay_steps,
+            cutoff=cutoff,
+            periodic=periodic,
+            seed=seed,
+            in_memory=in_memory,
+            num_validation_times=num_validation_times,
+            prior=prior,
+            cache_path=cache_path,
+            overwrite=overwrite,
+            url=url,
+            md5=md5,
+        )
+
+    def _default_prior(self) -> Prior:
+        return MaxwellBoltzmannPrior(scale=0.1)
+
+    def _build_pair(
+        self,
+        *,
+        name: str,
+        row,
+        trajectory,
+        atomic_numbers: np.ndarray,
+        masses: np.ndarray,
+        temperature: float,
+        rng: np.random.Generator,
+    ) -> dict:
+        t_start = int(row["t_start"])
+        t_end = int(row["t_end"])
+        if t_end - t_start <= self.time_delay_steps:
+            raise ValueError(
+                f"{name}: trajectory window [{t_start}, {t_end}) is shorter "
+                f"than time_delay_steps={self.time_delay_steps}."
+            )
+        time = int(rng.integers(t_start + self.time_delay_steps, t_end))
+        clean_positions = np.asarray(trajectory[time], dtype=np.float32)
+        noise = self.noise.sample(shape=clean_positions.shape, rng=rng)
+        start_positions = clean_positions + np.asarray(noise, dtype=np.float32)
+        end_positions = clean_positions
+        prior = self.prior.sample(
+            temperature=temperature,
+            masses=masses,
+            shape=start_positions.shape,
+            rng=rng,
+        )
+        return {
+            "start_positions": start_positions,
+            "end_positions": end_positions,
+            "prior": np.asarray(prior, dtype=np.float32),
+            "neighbor_positions": [start_positions],
         }

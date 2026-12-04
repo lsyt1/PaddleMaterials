@@ -41,14 +41,13 @@ import numpy as np
 import paddle
 from ase import data as ase_data
 
-from ppmat.models import build_model
 from ppmat.models.liflow.geometry import get_neighbor_list_batch
 from ppmat.models.liflow.prior import AdaptiveMaxwellBoltzmannPrior
 from ppmat.models.liflow.prior import MaxwellBoltzmannPrior
 from ppmat.models.liflow.prior import NormalPrior
 from ppmat.models.liflow.prior import Prior
+from ppmat.predictor.base import BasePredictor
 from ppmat.utils import logger
-from ppmat.utils import save_load
 
 DEFAULT_CUTOFF = 5.0
 DEFAULT_PROPAGATOR_PRIOR = [[1.0, 10.0], [0.316, 3.16]]
@@ -82,7 +81,7 @@ def _load_element_index(element_index) -> np.ndarray | None:
     return array
 
 
-class IntegratorPredictor:
+class IntegratorPredictor(BasePredictor):
     """Iterative LiFlow propagator/corrector simulator.
 
     Args:
@@ -90,9 +89,9 @@ class IntegratorPredictor:
             from ``propagator_config`` and loaded from ``propagator_checkpoint``.
         corrector_model: Optional instantiated corrector.
         propagator_config: Training YAML of the propagator.
-        propagator_checkpoint: Checkpoint loaded with ``strict=True``.
+        propagator_checkpoint: Local propagator checkpoint path.
         corrector_config: Training YAML of the corrector.
-        corrector_checkpoint: Checkpoint loaded with ``strict=True``.
+        corrector_checkpoint: Local corrector checkpoint path.
         cutoff: Neighbour-list cutoff in Angstrom.
         periodic: Whether to use periodic boundary conditions.
         element_index: Array (or ``.npy``/``.npz`` path) mapping atomic number
@@ -113,8 +112,12 @@ class IntegratorPredictor:
         propagator_model: Optional[paddle.nn.Layer] = None,
         corrector_model: Optional[paddle.nn.Layer] = None,
         *,
+        propagator_name: Optional[str] = None,
+        propagator_weights: Optional[str] = None,
         propagator_config: Optional[str] = None,
         propagator_checkpoint: Optional[str] = None,
+        corrector_name: Optional[str] = None,
+        corrector_weights: Optional[str] = None,
         corrector_config: Optional[str] = None,
         corrector_checkpoint: Optional[str] = None,
         cutoff: float = DEFAULT_CUTOFF,
@@ -126,19 +129,75 @@ class IntegratorPredictor:
         scale_frame_index: int = 0,
         execution_backend: Optional[str] = None,
     ):
-        if propagator_model is None:
-            propagator_model = self._load_model(
-                propagator_config, propagator_checkpoint, "propagator"
-            )
-        if corrector_model is None and (
-            corrector_config is not None or corrector_checkpoint is not None
+        propagator_is_instance = propagator_model is not None
+        corrector_is_instance = corrector_model is not None
+        if propagator_model is not None and (
+            propagator_name is not None
+            or propagator_config is not None
+            or propagator_checkpoint is not None
         ):
-            corrector_model = self._load_model(
-                corrector_config, corrector_checkpoint, "corrector"
+            raise ValueError(
+                "Provide a propagator model instance or a registered/local source, not both."
             )
+        if corrector_model is not None and (
+            corrector_name is not None
+            or corrector_config is not None
+            or corrector_checkpoint is not None
+        ):
+            raise ValueError(
+                "Provide a corrector model instance or a registered/local source, not both."
+            )
+
+        config_overrides = (
+            [f"Execution.backend={execution_backend}"]
+            if execution_backend is not None
+            else None
+        )
+        if not propagator_is_instance:
+            if (
+                propagator_name is None
+                and propagator_config is not None
+                and propagator_checkpoint is None
+            ):
+                raise ValueError(
+                    "A propagator checkpoint is required with propagator_config."
+                )
+            super().__init__(
+                model_name=propagator_name,
+                weights_name=propagator_weights,
+                config_path=propagator_config,
+                checkpoint_path=propagator_checkpoint,
+                config_overrides=config_overrides,
+            )
+            self.load_inference_model()
+            propagator_model = self.model
+            if execution_backend is None:
+                execution_backend = (self.config.get("Execution") or {}).get("backend")
+        else:
+            super().__init__()
+
+        if not corrector_is_instance and (
+            corrector_name is not None
+            or corrector_config is not None
+            or corrector_checkpoint is not None
+        ):
+            corrector_loader = BasePredictor(
+                model_name=corrector_name,
+                weights_name=corrector_weights,
+                config_path=corrector_config,
+                checkpoint_path=corrector_checkpoint,
+                config_overrides=config_overrides,
+            )
+            corrector_loader.load_inference_model()
+            corrector_model = corrector_loader.model
+            if execution_backend is None:
+                execution_backend = (
+                    corrector_loader.config.get("Execution") or {}
+                ).get("backend")
 
         self.propagator = propagator_model
         self.corrector = corrector_model
+        self.model = propagator_model
         self.cutoff = float(cutoff)
         self.periodic = bool(periodic)
         self.element_index = _load_element_index(element_index)
@@ -165,30 +224,93 @@ class IntegratorPredictor:
             )
             model.eval()
 
-    # ------------------------------------------------------------------
-    # construction helpers
-    # ------------------------------------------------------------------
     @staticmethod
-    def _load_model(
-        config_path: Optional[str],
-        checkpoint_path: Optional[str],
-        role: str,
-    ) -> paddle.nn.Layer:
-        if config_path is None or checkpoint_path is None:
-            raise ValueError(
-                f"{role}: both config_path and checkpoint_path are required when "
-                "no model instance is provided."
-            )
-        from omegaconf import OmegaConf
+    def calculate_msd(
+        trajectory: np.ndarray,
+        atom_mask: np.ndarray | None = None,
+        final_only: bool = True,
+    ) -> np.ndarray | float:
+        trajectory = np.asarray(trajectory, dtype=np.float64)
+        squared_displacements = np.sum((trajectory - trajectory[0]) ** 2, axis=-1)
+        if atom_mask is not None:
+            squared_displacements = squared_displacements[:, atom_mask]
+        if final_only:
+            return np.mean(squared_displacements[-1])
+        return np.mean(squared_displacements, axis=-1)
 
-        config = OmegaConf.load(config_path)
-        config = OmegaConf.to_container(config, resolve=True)
-        model_config = config.get("Model", None)
-        assert model_config is not None, "Model config must be provided."
-        model = build_model(model_config)
-        logger.info(f"Loading {role} weights from {checkpoint_path} with strict=True")
-        save_load.load_pretrain(model, checkpoint_path, strict=True)
-        return model
+    @staticmethod
+    def calculate_average_rdf(
+        trajectory: np.ndarray,
+        lattice: np.ndarray,
+        rmax: float = 5.0,
+        nbins: int = 50,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        from ase import Atoms
+        from ase import neighborlist
+
+        trajectory = np.asarray(trajectory, dtype=np.float64)
+        lattice = np.asarray(lattice, dtype=np.float64)
+        num_atoms = trajectory.shape[1]
+        volume = abs(np.linalg.det(lattice))
+        bins = np.linspace(0, rmax, nbins + 1)
+        centers = (bins[:-1] + bins[1:]) / 2
+        shell_volume = 4 * np.pi * centers**2 * (bins[1] - bins[0])
+        density = num_atoms / volume
+        normalization = shell_volume * density * num_atoms
+
+        frame_rdfs = []
+        for positions in trajectory:
+            atoms = Atoms(
+                numbers=np.ones(num_atoms, dtype=np.int64),
+                positions=positions,
+                cell=lattice,
+                pbc=True,
+            )
+            source, target, image = neighborlist.neighbor_list(
+                "ijS", atoms, rmax, self_interaction=False
+            )
+            vectors = positions[target] - positions[source] + image @ lattice
+            distances = np.linalg.norm(vectors, axis=-1)
+            counts, _ = np.histogram(distances, bins=bins)
+            frame_rdfs.append(counts / normalization)
+        return centers, np.mean(frame_rdfs, axis=0)
+
+    @classmethod
+    def evaluate_trajectory(
+        cls,
+        prediction: np.ndarray,
+        reference: np.ndarray,
+        atomic_numbers: np.ndarray,
+        lattice: np.ndarray,
+        rmax: float = 5.0,
+        nbins: int = 50,
+    ) -> dict:
+        atomic_numbers = np.asarray(atomic_numbers, dtype=np.int64)
+        prediction = np.asarray(prediction, dtype=np.float64)
+        reference = np.asarray(reference, dtype=np.float64)
+        li_mask = atomic_numbers == 3
+        frame_mask = ~li_mask
+
+        msd_li = cls.calculate_msd(prediction, li_mask)
+        msd_li_reference = cls.calculate_msd(reference, li_mask)
+        msd_frame = cls.calculate_msd(prediction, frame_mask)
+        msd_frame_reference = cls.calculate_msd(reference, frame_mask)
+        trajectory_for_rdf = prediction[-1:] if prediction.shape[0] <= 5 else prediction[5:]
+        reference_for_rdf = reference[500::100]
+        _, rdf = cls.calculate_average_rdf(
+            trajectory_for_rdf, lattice, rmax=rmax, nbins=nbins
+        )
+        _, reference_rdf = cls.calculate_average_rdf(
+            reference_for_rdf, lattice, rmax=rmax, nbins=nbins
+        )
+        return {
+            "msd_Li": float(msd_li),
+            "msd_Li_ref": float(msd_li_reference),
+            "msd_frame": float(msd_frame),
+            "msd_frame_ref": float(msd_frame_reference),
+            "rdf_mae": float(np.mean(np.abs(rdf - reference_rdf))),
+            "final_step": int(prediction.shape[0] - 1),
+        }
 
     def _elements(self, atomic_numbers: np.ndarray) -> np.ndarray:
         """Map atomic numbers ``Z`` to the contiguous element indices."""

@@ -7,7 +7,6 @@ Global:
 Trainer:
   output_dir: output/liflow_universal_corrector
   max_epochs: 500
-  max_iter: null
   seed: 42
   compute_metric_during_train: false
   save_freq: 10

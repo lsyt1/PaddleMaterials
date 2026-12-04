@@ -19,18 +19,16 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from molecular_dynamics_integrator.evaluate import calculate_average_rdf
-from molecular_dynamics_integrator.evaluate import calculate_msd
-from molecular_dynamics_integrator.evaluate import evaluate_trajectory
+from ppmat.predictor.integrator_predictor import IntegratorPredictor
 
 
 def test_msd_known_translation():
     trajectory = np.array([[[0.0, 0.0, 0.0]], [[1.0, 2.0, 2.0]]])
-    assert calculate_msd(trajectory) == pytest.approx(9.0)
+    assert IntegratorPredictor.calculate_msd(trajectory) == pytest.approx(9.0)
 
 
 def test_rdf_output_shape(trajectory_fixture, lattice_fixture):
-    distance, rdf = calculate_average_rdf(
+    distance, rdf = IntegratorPredictor.calculate_average_rdf(
         trajectory_fixture, lattice_fixture, rmax=5.0, nbins=50
     )
     assert distance.shape == (50,)
@@ -41,8 +39,12 @@ def test_rdf_output_shape(trajectory_fixture, lattice_fixture):
 def test_msd_respects_atom_mask():
     traj = np.zeros((2, 3, 3))
     traj[1, 0] = [1.0, 0.0, 0.0]  # only atom 0 moves by 1
-    assert calculate_msd(traj, np.array([True, False, False])) == pytest.approx(1.0)
-    assert calculate_msd(traj, np.array([False, True, False])) == pytest.approx(0.0)
+    assert IntegratorPredictor.calculate_msd(
+        traj, np.array([True, False, False])
+    ) == pytest.approx(1.0)
+    assert IntegratorPredictor.calculate_msd(
+        traj, np.array([False, True, False])
+    ) == pytest.approx(0.0)
 
 
 def test_evaluate_trajectory_matches_reference():
@@ -54,7 +56,9 @@ def test_evaluate_trajectory_matches_reference():
     reference = np.stack([rng.normal(scale=0.1, size=(4, 3)) for _ in range(600)])
     prediction = reference[:30] + 1e-4
     n_frames = prediction.shape[0]
-    metrics = evaluate_trajectory(prediction, reference, atomic_numbers, lattice)
+    metrics = IntegratorPredictor.evaluate_trajectory(
+        prediction, reference, atomic_numbers, lattice
+    )
     assert set(metrics) == {
         "msd_Li",
         "msd_Li_ref",

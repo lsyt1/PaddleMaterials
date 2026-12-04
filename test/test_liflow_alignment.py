@@ -14,11 +14,9 @@
 
 """End-to-end alignment tests for the pure-tensor ``DualPaiNN`` port.
 
-The reference fixture ``reference_model.npz`` is produced by
-``scripts/generate_liflow_reference_model.py`` running the original PyTorch model.
-These tests load the exact parameter/buffer arrays (strictly), exercise the ported
-forward on the same fixed inputs, and compare output shape, gradients, rotation
-equivariance, and the periodic neighbor list against the recorded reference.
+The reference fixture ``reference_model.npz`` contains the parameter/buffer arrays
+from the original PyTorch model. These tests load the recorded arrays and compare
+output shape, gradients, rotation equivariance, and the periodic neighbor list.
 """
 
 from __future__ import annotations

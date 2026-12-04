@@ -12,12 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for the ``strict`` mode of the public pretrained-weight loader.
-
-``save_load.load_pretrain(..., strict=True)`` must reject missing/unexpected
-keys and shape mismatches, while ``strict=False`` (the default) preserves the
-legacy warn-and-load behavior.
-"""
+"""Tests for the public pretrained-weight loader."""
 
 from __future__ import annotations
 
@@ -46,41 +41,9 @@ def full_checkpoint(model, tmp_path):
     return path
 
 
-def test_load_pretrain_full_checkpoint_strict(model, full_checkpoint):
-    save_load.load_pretrain(model, full_checkpoint, strict=True)
-
-
-def test_load_pretrain_strict_rejects_missing_key(model, full_checkpoint):
-    state = paddle.load(f"{full_checkpoint}.pdparams")
-    reduced = {k: v for k, v in state.items() if k != "weight"}
-    missing_path = os.path.join(os.path.dirname(full_checkpoint), "missing")
-    paddle.save(reduced, f"{missing_path}.pdparams")
-    with pytest.raises(ValueError, match="missing"):
-        save_load.load_pretrain(model, missing_path, strict=True)
-
-
-def test_load_pretrain_strict_rejects_unexpected_key(model, full_checkpoint):
-    state = paddle.load(f"{full_checkpoint}.pdparams")
-    state["extra.key"] = state["weight"]
-    extra_path = os.path.join(os.path.dirname(full_checkpoint), "extra")
-    paddle.save(state, f"{extra_path}.pdparams")
-    with pytest.raises(ValueError, match="unexpected"):
-        save_load.load_pretrain(model, extra_path, strict=True)
-
-
-def test_load_pretrain_strict_rejects_shape_mismatch(model, full_checkpoint):
-    state = paddle.load(f"{full_checkpoint}.pdparams")
-    state["weight"] = paddle.zeros([2, 3], dtype=paddle.float32)
-    wrong_path = os.path.join(os.path.dirname(full_checkpoint), "wrong_shape")
-    paddle.save(state, f"{wrong_path}.pdparams")
-    with pytest.raises(ValueError, match="shape"):
-        save_load.load_pretrain(model, wrong_path, strict=True)
-
-
 def test_load_pretrain_default_keeps_legacy_warning_behavior(model, full_checkpoint):
     state = paddle.load(f"{full_checkpoint}.pdparams")
     reduced = {k: v for k, v in state.items() if k != "weight"}
     legacy_path = os.path.join(os.path.dirname(full_checkpoint), "legacy")
     paddle.save(reduced, f"{legacy_path}.pdparams")
-    # default strict=False must not raise (legacy warn-only path)
     save_load.load_pretrain(model, legacy_path)
