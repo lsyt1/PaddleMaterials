@@ -28,7 +28,6 @@ from ppmat.utils.scatter import scatter_sum  # noqa: F401
 __all__ = [
     "get_unit_vectors_and_lengths",
     "get_neighbor_list_batch",
-    "unwrap_trajectory",
 ]
 
 
@@ -72,14 +71,3 @@ def get_neighbor_list_batch(
     edge_index = edge_attrs[:, :2].T
     shifts = edge_attrs[:, 2:] @ lattice  # convert images to Cartesian
     return edge_index, shifts
-
-
-def unwrap_trajectory(
-    positions,
-    lattice,
-):
-    positions = np.asarray(positions)
-    frac_diff = np.diff(positions, axis=0) @ np.linalg.inv(lattice)
-    frac_diff_unwrap = frac_diff - np.floor(frac_diff + 0.5)
-    diff_unwrap = frac_diff_unwrap @ lattice
-    return np.cumsum(np.concatenate((positions[0, None], diff_unwrap), axis=0), axis=0)
