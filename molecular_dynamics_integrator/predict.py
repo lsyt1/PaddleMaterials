@@ -50,10 +50,9 @@ def _build_side(predict_cfg: dict, prefix: str):
     """Build one model side from the registry or return ``None``.
 
     ``<prefix>_model`` names a registered weight package (auto-downloaded and
-    strict-loaded).  ``<prefix>_config`` + ``<prefix>_checkpoint`` point at a
-    local training output and are forwarded to ``IntegratorPredictor``.  Exactly
-    one form may be configured; ``None`` for both means the side is disabled
-    (used for the corrector, whose checkpoint is not published yet).
+    loaded).  ``<prefix>_config`` + ``<prefix>_checkpoint`` point at a local
+    training output and are forwarded to ``IntegratorPredictor``.  Exactly one
+    form may be configured; omitting both disables that model side.
     """
     model_name = predict_cfg.get(f"{prefix}_model", None)
     config_path = predict_cfg.get(f"{prefix}_config", None)
