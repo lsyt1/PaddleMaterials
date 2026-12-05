@@ -116,16 +116,7 @@ class LiFlow(RuntimeMixin, DualPaiNN):
             node_temperature,
         )
 
-    def forward(
-        self,
-        batch_data: Any,
-        return_loss: bool = True,
-        return_prediction: bool = True,
-    ) -> dict[str, dict[str, Any]]:
-        assert (
-            return_loss or return_prediction
-        ), "At least one of return_loss or return_prediction must be True."
-
+    def _forward(self, batch_data: Any):
         start_positions = _as_tensor(_get_field(batch_data, "start_positions"))
         end_positions = _as_tensor(_get_field(batch_data, "end_positions"))
         prior = _as_tensor(_get_field(batch_data, "prior"))
@@ -164,14 +155,26 @@ class LiFlow(RuntimeMixin, DualPaiNN):
             node_temperature,
         )
 
-        result = {"loss_dict": {}, "pred_dict": {}}
         if self.prediction_mode == "velocity":
             pred_key = "velocity"
             label = end_positions - source
         else:
             pred_key = "displacement"
             label = end_positions - start_positions
+        return pred_key, prediction, label, num_nodes
 
+    def forward(
+        self,
+        batch_data: Any,
+        return_loss: bool = True,
+        return_prediction: bool = True,
+    ) -> dict[str, dict[str, Any]]:
+        assert (
+            return_loss or return_prediction
+        ), "At least one of return_loss or return_prediction must be True."
+
+        pred_key, prediction, label, num_nodes = self._forward(batch_data)
+        result = {"loss_dict": {}, "pred_dict": {}}
         if return_prediction:
             result["pred_dict"][pred_key] = prediction
         if return_loss:

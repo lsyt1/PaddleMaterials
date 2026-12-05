@@ -10,9 +10,7 @@
 
 ## Models
 
-| Model | Checkpoint |
-| --- | --- |
-| `liflow_universal` | [Checkpoint archive](https://paddle-org.bj.bcebos.com/paddlematerials/checkpoints/molecular_dynamics_integrator/liflow/liflow_universal.zip) |
+`liflow_universal` (propagator) and `liflow_corrector` (corrector).
 
 ## Results
 

@@ -33,7 +33,7 @@ Model:
 
 Metric:
   velocity:
-    __class_name__: LiFlowMSE
+    __class_name__: paddle.nn.MSELoss
     __init_params__: {}
 
 Optimizer:
