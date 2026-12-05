@@ -91,9 +91,37 @@ TINY_INIT_PARAMS = {
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture()
-def mini_dataset_path() -> Path:
-    return Path(__file__).resolve().parent / "fixtures" / "liflow" / "dataset_mini"
+@pytest.fixture(scope="session")
+def mini_dataset_path(tmp_path_factory) -> Path:
+    """Write a minimal dataset that mirrors the released archive layout."""
+    root = tmp_path_factory.mktemp("liflow_mini")
+    rng = np.random.default_rng(0)
+    specs = {
+        "train": [("train_a", 4), ("train_b", 4), ("train_c", 5)],
+        "val": [("val_a", 3), ("val_b", 3)],
+        "test": [("test_a", 3)],
+    }
+    positions, atomic_numbers, lattices = {}, {}, {}
+    for split, rows in specs.items():
+        lines = ["name,temp,t_start,t_end,prior_Li,prior_frame,comp"]
+        for name, num_atoms in rows:
+            base = rng.normal(scale=0.5, size=(num_atoms, 3))
+            walk = np.cumsum(rng.normal(scale=0.02, size=(120, num_atoms, 3)), axis=0)
+            positions[name] = (walk + base).astype(np.float32)
+            atomic_numbers[name] = np.resize(
+                np.array([3, 8], dtype=np.int64), num_atoms
+            )
+            lattices[name] = np.eye(3, dtype=np.float64) * 10.0
+            lines.append(f"{name},800,0,119,1,0,mini")
+        (root / f"{split}.csv").write_text("\n".join(lines) + "\n")
+
+    np.savez(root / "positions_800K.npz", **positions)
+    np.save(root / "atomic_numbers.npy", np.array(atomic_numbers, dtype=object))
+    np.save(root / "lattice.npy", np.array(lattices, dtype=object))
+    element_index = np.zeros(18, dtype=np.int64)
+    element_index[[1, 3, 6, 8]] = [0, 1, 2, 3]
+    np.save(root / "element_index.npy", element_index)
+    return root
 
 
 def _as_numpy(value):
@@ -343,10 +371,10 @@ def test_zero_edge_graph_batches_through_liflow_collator(mini_dataset_path):
 
 
 @pytest.mark.parametrize("dataset_cls", DATASET_CLASSES)
-def test_short_window_is_rejected(tmp_path, dataset_cls):
+def test_short_window_is_rejected(tmp_path, mini_dataset_path, dataset_cls):
     import pandas as pd
 
-    source = Path(__file__).resolve().parent / "fixtures" / "liflow" / "dataset_mini"
+    source = mini_dataset_path
     for name in ("atomic_numbers.npy", "element_index.npy", "lattice.npy"):
         (tmp_path / name).write_bytes((source / name).read_bytes())
     for name in ("positions_800K.npz",):

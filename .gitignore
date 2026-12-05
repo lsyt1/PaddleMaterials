@@ -185,6 +185,3 @@ graphify-out
 .agents
 .codex
 demo/
-
-# LiFlow test cache
-test/fixtures/liflow/dataset_mini_cache/
