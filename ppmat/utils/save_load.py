@@ -76,11 +76,7 @@ def _load_pretrain_from_path(path: str, model: nn.Layer):
     logger.message(f"Finish loading pretrained model from: {path}.pdparams")
 
 
-def load_pretrain(
-    model: nn.Layer,
-    path: str,
-    weights_name: Optional[str] = None,
-):
+def load_pretrain(model: nn.Layer, path: str, weights_name: Optional[str] = None):
     """
     Load pretrained model from given path or URL.
 
